@@ -51,8 +51,8 @@ f fj pr open                     list open PRs of the current repo
 | CI status of a commit | `f fj pr status HEAD` |
 | list open PRs on origin | `f fj pr open` (or `f fj call repoListPullRequests …`) |
 | get a PR | `f fj call repoGetPullRequest {owner,repo,number}` |
-| create/update an issue | `f fj call issueCreate {owner,repo,body:{title,body}}` |
-| list repo issues | `f fj call issueList {owner,repo,state:"all"}` |
+| create/update an issue | `f fj call issueCreateIssue {owner,repo,body:{title,body}}` |
+| list repo issues | `f fj call issueListIssues {owner,repo,state:"all"}` |
 
 Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pipeline` for CI, `f fj ls issue` for issues).
 
