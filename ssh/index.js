@@ -112,7 +112,70 @@ function configCred() {
 
 // -------------------------------------------------------------------- creds
 
-/** Live unlocked daemon state, from the lockfile (never blocks, never prompts). */
+/**
+ * Is the creds store open? ASK creds first; the lockfile is only a fallback.
+ *
+ * This exists because the lockfile cannot answer the question. `f creds unlock
+ * --permanent` (the key-file path, and the only path a headless guest has —
+ * there is no TTY for an interactive unlock) leaves `.creds-daemon` without a
+ * usable `ttl`, so the old `start + ttl*1000 > now` arithmetic evaluates to
+ * NaN, the comparison is false, and `f ssh status` printed "creds locked"
+ * while every other `f` command worked and `f creds status` said "unlocked
+ * (permanent, key file)". Host access failed with creds perfectly healthy, and
+ * the remedy it prescribed was already done. CONTRACT C0: ask, don't peek.
+ *
+ * Order matters as much as the answer: probing the socket before asking creds
+ * answers from our own guess and never triggers creds' key-file revival, which
+ * re-creates the same ticket. creds gets the first chance; the lockfile is
+ * consulted only when no credsApi is available (a published `f` hands
+ * ctx = {fVersion, ucks, self} and no credsApi).
+ */
+async function storeOpen(credsApi) {
+  if (credsApi && typeof credsApi.status === "function") {
+    try {
+      const st = await credsApi.status();
+      if (st && typeof st === "object") {
+        if (typeof st.unlocked === "boolean") return st.unlocked;
+        if (typeof st.open === "boolean") return st.open;
+      } else if (typeof st === "boolean") {
+        return st;
+      }
+    } catch {
+      /* creds gave no usable answer — fall through to the lockfile */
+    }
+  }
+  if (credsApi && typeof credsApi.list === "function") {
+    // A store that answers a read at all is open, whatever the lockfile claims.
+    try {
+      await credsApi.list();
+      return true;
+    } catch (e) {
+      if (/locked/i.test(String(e && e.message))) return false;
+      return true; // reachable but errored: open; the read path will explain
+    }
+  }
+  if (credsUnlocked()) return true;
+  // A permanent unlock is recorded without a ttl: tell "no ttl because it is
+  // permanent" apart from "expired", which the raw arithmetic could not.
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(F, ".creds-daemon"), "utf8"));
+    if (raw?.pid) {
+      try {
+        process.kill(raw.pid, 0);
+        if (raw.permanent === true || raw.ttl == null || !Number.isFinite(raw.ttl)) {
+          return true;
+        }
+      } catch {
+        return false; // daemon gone
+      }
+    }
+  } catch {
+    /* no lockfile at all */
+  }
+  return false;
+}
+
+/** Live unlocked daemon state, from the lockfile (fallback path only). */
 function credsUnlocked() {
   let lf;
   try {
@@ -314,6 +377,7 @@ function credCandidates(host, explicit) {
  * Returns { pem, src } | { locked } | { error, name } | { missing: true }.
  */
 async function findKey(credsApi, names) {
+  if (!(await storeOpen(credsApi))) return { locked: true };
   const fast = await probeBox(credsApi, names);
   if (fast.pem) return fast;
   if (fast.locked) return { locked: true };
@@ -752,8 +816,8 @@ async function cmdStatus(credsApi, opts) {
     : agentAlive(socketPath()) ? socketPath() : null;
   const names = credCandidates("", opts.cred);
   const key = await findKey(credsApi, names);
-  const locked = !credsUnlocked();
-  console.log(`creds\t${locked ? "locked" : "unlocked"}`);
+  const open = await storeOpen(credsApi);
+  console.log(`creds\t${open ? "unlocked" : "locked"}`);
   console.log(`key\t${key.pem ? key.src : key.locked ? "unknown (creds locked)" : key.error ? `error: ${key.error}` : "not found"}`);
   if (key.pem) {
     console.log(`key.type\t${isEncryptedPem(key.pem) ? "passphrase-protected" : "unencrypted"}`);
@@ -1018,5 +1082,6 @@ export function register(ctx) {
   };
 }
 
+export { cmdStatus, storeOpen };
 export default { register };
 
