@@ -67,8 +67,29 @@ test("cmdJoblogs skips flag values when it collects the grep pattern", () => {
   );
 });
 
-test("repoPathArg still accepts the documented --repo forms (guard for the fix)", () => {
-  const b = bodyOf("repoPathArg");
-  assert.match(b, /indexOf\("--repo"\)/, "--repo handling must stay in repoPathArg");
-  assert.match(b, /--repo needs/, "a --repo value without a slash must still error loudly");
+// The point of the fix is that --repo has exactly ONE reader. This pins the
+// reader by behaviour rather than by function name, so the guard cannot be
+// satisfied by a function of the right name that reads argv by index again.
+test("--repo is owned by one reader, and a slashless value still errors (guard for the fix)", () => {
+  assert.match(
+    SRC,
+    /function repoSelectionArg\(/,
+    "the single --repo reader is gone — renamed?",
+  );
+  assert.match(SRC, /--repo needs <owner>\/<repo>/, "a --repo value without a slash must still error loudly");
+  // Only repoSelectionArg may look --repo up by index. A second copy of that
+  // index walk is how cmdJoblogs came to grep with a repo name.
+  // Scan CODE, not prose: the first version of this pin matched its own
+  // explanatory comment and failed on a file that has exactly one reader.
+  const code = SRC.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  assert.doesNotMatch(
+    code,
+    /indexOf\(\s*["'`]--repo["'`]\s*\)/,
+    "argv is being walked for --repo by index, outside the single reader",
+  );
+  assert.match(
+    code,
+    /values\["--repo"\]/,
+    "nothing takes --repo from the paired walk: the flag is unowned again",
+  );
 });
