@@ -3,6 +3,10 @@
   "type": "module",
   "description": "f fj: call the Forgejo/Gitea API via @llamaduck/forgejo-ts",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test-reporter=tap --test test/",
+    "test:suite": "node --test-reporter=tap --test suite-gate/"
+  },
   "dependencies": {
     "@llamaduck/forgejo-ts": "^15.0.9"
   },
