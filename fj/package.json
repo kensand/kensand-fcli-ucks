@@ -4,8 +4,8 @@
   "description": "f fj: call the Forgejo/Gitea API via @llamaduck/forgejo-ts",
   "main": "index.js",
   "scripts": {
-    "test": "node --test-reporter=tap --test test/",
-    "test:suite": "node --test-reporter=tap --test suite-gate/"
+    "test": "node --test --test-reporter=tap test/",
+    "test:all": "node test/run-all.mjs"
   },
   "dependencies": {
     "@llamaduck/forgejo-ts": "^15.0.9"
