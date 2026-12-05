@@ -1,10 +1,14 @@
 // Single entry point for the fj uck suites.
-//   node test/run-all.mjs
-// Exits non-zero if any suite fails. The suites are offline (source-shape
-// assertions only, no network) and MUST print a `# tests` summary: this suite
-// used to hang, and a per-file pass line is not acceptance for a runner that
-// can go quiet without ever reporting a count. A suite that times out is a
-// FAILURE, not a slow pass.
+//   node fj/test/run-all.mjs
+// Exits non-zero if any suite fails. Every suite here is offline (a local HTTP
+// server at most, no network, no credentials). Two failure modes are treated as
+// failures, because a per-file "pass" line is not acceptance for a runner that
+// can also go quiet:
+//   - a suite that exits non-zero, or that hits the timeout (a hang is a
+//     failure, not a slow pass);
+//   - a suite that exits 0 without printing a "# tests" count at all -- the
+//     shape a swallowed test file has, which is how the first version of
+//     joblogs-e2e.test.mjs reported 1 test of 3 and still looked green.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,8 +32,6 @@ for (const f of suites) {
     bad++;
     process.stdout.write(`SUITE TIMEOUT/FAIL: ${f} (status ${r.status}, signal ${r.signal})\n`);
   } else if (!/^# tests \d+/m.test(o)) {
-    // A run that exits 0 without ever counting tests is the hang-shaped failure
-    // this harness exists to catch.
     bad++;
     process.stdout.write(`SUITE REPORTED NO "# tests" COUNT: ${f}\n`);
   }
