@@ -788,8 +788,11 @@ function parseKvPairs(tokens) {
 }
 
 function parseRepoPath(p) {
-  const m = p.match(/^\/repos\/([^/]+)\/([^/]+)\/?(.*)$/);
-  if (!m) err(`expected /repos/<owner>/<repo>[/...] or <owner>/<repo>[/...]`);
+  // The error text has always offered the bare <owner>/<repo> form; only the
+  // /repos/... prefix was ever matched, so a caller who followed the message got the
+  // message back. Accept both.
+  const m = p.match(/^\/repos\/([^/]+)\/([^/]+)\/?(.*)$/) || String(p).match(/^([^/]+)\/([^/]+)\/?(.*)$/);
+  if (!m) err(`expected /repos/<owner>/<repo>[/...] or <owner>/<repo>[/...], got "${p}"`);
   return { owner: m[1], repo: m[2], rest: m[3] || null };
 }
 
@@ -814,8 +817,15 @@ function repoPathArg(rest) {
   const i = rest.indexOf("--repo");
   if (i !== -1) {
     const v = rest[i + 1];
-    if (!v || v.includes("/")) return v;
-    err("--repo needs <owner>/<repo>");
+    // `!v.includes('/')` used to RETURN v, so a value with no slash
+    // (--repo myrepo) was handed back as the repo path and blew up later in
+    // parseRepoPath with the generic "expected /repos/<owner>/<repo>" -- an
+    // error that names neither the flag nor what was wrong with its value.
+    if (!v) err("--repo needs <owner>/<repo>");
+    if (!v.includes("/") && !v.startsWith("/repos/")) {
+      err(`--repo needs <owner>/<repo>, got "${v}"`);
+    }
+    return v;
   }
   const p = rest.find((t) => !t.startsWith("-") && !t.includes("=") && t !== "newest" && !/^\d+$/.test(t) && t.includes("/"));
   return p ? p : repoPathFromCwd();
@@ -893,12 +903,20 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   const jobFilter = jobI !== -1 ? rest[jobI + 1] : null;
   const outI = rest.indexOf("--out");
   const outDir = outI !== -1 ? rest[outI + 1] : null;
-  const known = new Set([idArg, "--job", jobFilter, "--out", outDir]);
-  const grep = rest.filter((t) => !known.has(t)).join(" ");
-  if (!grep && !outDir) err("nothing to do: pass a grep pattern and/or --out <dir> to keep the raw logs");
-
+  // The repo goes first: repoPathArg returns exactly one of an --repo value, a
+  // bare <owner>/<repo> token, or the git origin of the cwd (never a token).
+  //
+  // Everything left that is not a flag or a flag value is the grep pattern.
+  // Excluding the repo from `known` alone was not enough -- it is still a
+  // token, so it also became grep text: `f fj runs 3583 --joblogs --out /tmp
+  // owner/repo` filtered the log it had just downloaded through a regex
+  // built from the repo name and reported "no lines matching" for a 4 800-line
+  // log. The repo is an argument, not a pattern.
   const repoPath = repoPathArg(rest);
   const { owner, repo } = parseRepoPath("/repos/" + repoPath);
+  const known = new Set([idArg, "--job", jobFilter, "--out", outDir, repoPath, "--repo"]);
+  const grep = rest.filter((t) => !known.has(t)).join(" ");
+  if (!grep && !outDir) err("nothing to do: pass a grep pattern and/or --out <dir> to keep the raw logs");
   const client = await actionsClient(flagUrl, flagToken, credsApi, opts);
 
   const res = await client.get({
@@ -1033,6 +1051,14 @@ export function register(_ctx) {
       // pull out global flags
       let flagUrl = null;
       let flagToken = null;
+      // --repo is documented for runs/joblogs/pr, but it only ever reached the
+      // subcommands as a *positional* token, and this loop dropped it from pos
+      // before they saw it: `f fj --repo o/r runs newest` outside a git clone printed
+      // the usage text (which reads like a bad command, not a missing repo) and
+      // `f fj runs <id> --joblogs` died on "no git origin in current directory".
+      // Reading the job log of a CI run is exactly the case where you are not
+      // standing in a clone of the repo that ran it.
+      let flagRepo = null;
       // Opt-in only. The default is a fast failure (see resolveToken); --wait
       // restores blocking so a long-running job can park until a human sets the
       // cred elsewhere. --timeout sets that window; 0 makes --wait a no-op.
@@ -1042,6 +1068,7 @@ export function register(_ctx) {
         const a = _[i];
         if (a === "--url") { flagUrl = _[++i]; continue; }
         if (a === "--token") { flagToken = _[++i]; continue; }
+        if (a === "--repo") { flagRepo = _[++i]; continue; }
         if (a === "--wait") {
           // Accepts a bare --wait (block up to 300s) or --wait 600. A value is
           // only consumed if it is a number, so `f fj --wait push` does not eat
@@ -1053,7 +1080,8 @@ export function register(_ctx) {
         if (a === "--timeout") { waitSec = Number(_[++i]); continue; } // deprecated alias
         pos.push(a);
       }
-      const [cmd, ...rest] = pos;
+      let [cmd, ...rest] = pos;
+      if (flagRepo) rest.unshift("--repo", flagRepo);
       const opts = { waitMs: waitSec * 1000 };
       // The single interface into the credential store. Everything below goes
       // through it; fj holds no lockfile reader, no socket client and no copy of

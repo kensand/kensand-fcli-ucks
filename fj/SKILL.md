@@ -37,6 +37,11 @@ f fj pr open                     list open PRs of the current repo
 ```
 
 `runs`, `joblogs`, and `pr` take `--repo <owner>/<repo>` to target a repo other than the current git origin.
+It is a *global* flag, so it goes before the subcommand (`f fj --repo o/r runs 3583
+  --joblogs FAIL:`); it is what you use to read a CI job log from anywhere that is not
+  a clone of the repo that ran it. A bare `<owner>/<repo>` positional works too.
+  `--joblogs` needs a grep pattern and/or `--out <dir>`; the repo token is never part
+  of the pattern.
 
 `json` arg: flat keys map to path/query params; a `body` key is the request body.
 
