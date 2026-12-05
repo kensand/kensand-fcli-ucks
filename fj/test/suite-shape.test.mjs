@@ -45,6 +45,18 @@
 //    exclusion signal: inside the nested child this file registers ONE witness
 //    test instead of a second spawner. The nesting is exactly two deep, and the
 //    nested count is a real count of the directory.
+//
+// What this file does NOT claim. The brief's literal command is
+// `node --test test/`, and on node 26 that still means the `spec` reporter:
+// measured on THIS branch it exits 0 and prints `ℹ tests 8` with no `# tests`
+// line. No flag makes bare `node --test test/` emit TAP — `--test-reporter` is an
+// argument with no default to override, and NODE_TEST_REPORTER is ignored (fact 2)
+// — and making the default reporter print a count would mean reimplementing
+// node's reporter machinery inside a uck's test dir, which is not this repo's
+// business. So the acceptance is met in its reportable form,
+// `node --test --test-reporter=tap test/`, which is what `npm test` runs and what
+// the gate below spawns; a bare `node --test test/` stays exit-0-with-no-count on
+// this node, and this file states that instead of pretending otherwise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
