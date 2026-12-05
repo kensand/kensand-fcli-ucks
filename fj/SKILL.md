@@ -36,7 +36,7 @@ f fj pr status <sha|ref>         commit CI status (e.g. HEAD, origin/main)
 f fj pr open                     list open PRs of the current repo
 ```
 
-`runs`, `joblogs`, and `pr` take `--repo <owner>/<repo>` to target a repo other than the current git origin.
+`runs`, `joblogs`, and `pr` take `--repo <owner>/<repo>` to target a repo other than the current git origin. In `joblogs`/`runs --joblogs`, any leftover bare token is the grep pattern: `--repo`, `--job` and `--out` each consume their value, so a flag value is never mistaken for the pattern.
 
 `json` arg: flat keys map to path/query params; a `body` key is the request body.
 

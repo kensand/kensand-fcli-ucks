@@ -893,8 +893,33 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   const jobFilter = jobI !== -1 ? rest[jobI + 1] : null;
   const outI = rest.indexOf("--out");
   const outDir = outI !== -1 ? rest[outI + 1] : null;
-  const known = new Set([idArg, "--job", jobFilter, "--out", outDir]);
-  const grep = rest.filter((t) => !known.has(t)).join(" ");
+  // Positional collection must know that a flag CONSUMES its value. The old
+  // shape was `rest.filter((t) => !known.has(t)).join(" ")` over a `known` set
+  // of the tokens this function happens to have picked up -- which excluded the
+  // flags themselves but not the value sitting in the slot after them. So
+  //   f fj joblogs 123 --repo o/r --out /tmp/x
+  //   f fj joblogs 123 --job build --repo o/r FAIL
+  // built the grep pattern "--repo o/r" (or "--repo o/r FAIL"), searched a
+  // 4868-line CI log with it, found nothing, and printed
+  //   no lines matching /--repo kensand.net/nucleotide/
+  // -- the exact output behind three fleet tickets claiming that `f fj --repo`
+  // is broken. The download itself hit the right repo; only the grep silently
+  // got the wrong string, and a pattern that matches nothing is not an error,
+  // so nothing failed loudly. `--repo` is not read here at all (repoPathArg
+  // does), so neither it nor its operand was ever in `known`. Dropping a flag
+  // must drop its operand too.
+  const FLAGS_WITH_VALUE = new Set(["--repo", "--job", "--out"]);
+  const positionals = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i].startsWith("-")) {
+      if (FLAGS_WITH_VALUE.has(rest[i])) i++; // skip this flag's value too
+      continue;
+    }
+    positionals.push(rest[i]);
+  }
+  // The run id is positional but not part of the pattern; --job/--out values
+  // were consumed above by index. What is left, in argv order, is the grep.
+  const grep = positionals.filter((t) => t !== idArg).join(" ");
   if (!grep && !outDir) err("nothing to do: pass a grep pattern and/or --out <dir> to keep the raw logs");
 
   const repoPath = repoPathArg(rest);
