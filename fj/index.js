@@ -60,12 +60,31 @@ function gitOriginUrl(cwd) {
     // For a repo clone the origin is <host>/<org>/<repo>.git. We only want the
     // instance origin (the Forgejo host root), so drop the org/repo path.
     if (out.includes("://")) {
-      // URL form: https://host/... or ssh://[user@]host/.... .origin is only
-      // defined for http(s), so build the base from https:// + host (the API
-      // is always https, even when the git remote is ssh://).
-      try { const u = new URL(out); return u.host ? "https://" + u.host : null; } catch { return null; }
+      // URL form: https://host/... or ssh://[user@]host/....
+      //
+      // An http(s) origin carries its scheme, and that scheme is used as-is.
+      // It used to be thrown away and replaced with https://, so a clone whose
+      // origin is a plain http instance -- a local or LAN Forgejo, and every
+      // test instance -- had its requests sent to https://host, where TLS either
+      // fails outright or, if the port also serves TLS, reaches a DIFFERENT
+      // server than the one the clone names. For a run-id command the two are
+      // indistinguishable: a run id is just a number in a path, so the answer
+      // arrives in the right format and nothing downstream could tell it came
+      // from somewhere else. The same class of silent misrouting this uck
+      // refuses elsewhere (see assertRepoMatchesInstance), caused by the tool
+      // rather than by the caller.
+      //
+      // ssh:// and git:// carry no usable API scheme, so those keep https://:
+      // the API is https even when the git remote is not, and ssh://host:path
+      // has no port for the API anyway.
+      try {
+        const u = new URL(out);
+        if (!u.host) return null;
+        return u.protocol === "http:" || u.protocol === "https:" ? u.origin : "https://" + u.host;
+      } catch { return null; }
     }
-    // scp-like: [user@]host:org/repo.git -> host
+    // scp-like: [user@]host:org/repo.git -> host. No scheme in this form at all,
+    // so https:// is the only guess available (see above).
     const m = out.match(/^(?:[\w.]+@)?([^:]+):/);
     if (m) return "https://" + m[1];
     return null;
@@ -350,6 +369,12 @@ function err(msg) {
   process.exit(1);
 }
 
+// Separator for the multi-line errors: a wrong-repo answer needs the two
+// hosts, the reason it is refused and the two ways to say what was meant, on
+// separate lines. It was referenced before it was ever declared, so every
+// guarded call died with ReferenceError instead of the explanation below.
+const NL = "\n";
+
 // ---- commands ----
 
 // Review event enum as accepted by THIS instance (Forgejo-native, not GitHub's
@@ -414,10 +439,11 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   if (sub === "status") {
-    // ref = first positional token that is not the --repo value
-    const repoIdx = rest.indexOf("--repo");
-    const repoVal = repoIdx !== -1 ? rest[repoIdx + 1] : null;
-    const ref = rest.find((t, i) => !t.startsWith("-") && i !== repoIdx + 1 && t !== repoVal) || "HEAD";
+    // ref = the first positional that is not a flag or a flag's operand.
+    // parseFlags owns that rule (it is the same rule whose absence let a repo
+    // name become a grep pattern); hand-writing `indexOf("--repo")` here again
+    // is a second reader of one argv, which is what this fix removes.
+    const ref = parseFlags(rest).positionals.find((t) => !/^\d+$/.test(t)) || "HEAD";
     let sha;
     try {
       sha = execSync(`git rev-parse --verify --quiet ${ref}^{commit}`, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim();
@@ -788,8 +814,15 @@ function parseKvPairs(tokens) {
 }
 
 function parseRepoPath(p) {
-  const m = p.match(/^\/repos\/([^/]+)\/([^/]+)\/?(.*)$/);
-  if (!m) err(`expected /repos/<owner>/<repo>[/...] or <owner>/<repo>[/...]`);
+  // The error text has always offered the bare <owner>/<repo> form; only the
+  // /repos/... prefix was ever matched, so a caller who followed the message got
+  // the message back. Accept both, and name the input that failed -- an error
+  // that recites the spec without saying what was wrong with THIS input sends
+  // the caller back to the command line to re-guess.
+  const m =
+    p.match(/^\/repos\/([^/]+)\/([^/]+)\/?(.*)$/) ||
+    String(p).match(/^([^/]+)\/([^/]+)\/?(.*)$/);
+  if (!m) err(`expected /repos/<owner>/<repo>[/...] or <owner>/<repo>[/...], got "${p}"`);
   return { owner: m[1], repo: m[2], rest: m[3] || null };
 }
 
@@ -807,20 +840,272 @@ function repoPathFromCwd() {
   }
 }
 
-function repoPathArg(rest) {
-  // Explicit --repo value wins, else the first bare owner/repo token, else
-  // the git origin of the current directory. Tokens with '=' or '-' are
-  // key=value pairs or flags and are never candidates.
-  const i = rest.indexOf("--repo");
-  if (i !== -1) {
-    const v = rest[i + 1];
-    if (!v || v.includes("/")) return v;
-    err("--repo needs <owner>/<repo>");
+// Every flag this uck takes by name, and whether it consumes an operand.
+// --repo/--url/--token/--wait/--timeout are global (read in register());
+// --job/--out belong to joblogs. The table exists so the ONE rule "a flag
+// consumes exactly one operand" is stated once instead of being re-implemented
+// per command, badly: cmdJoblogs' collector knew it for --job and --out and not
+// for --repo, so the repo name was left in the positional pile and became the
+// grep pattern.
+const FLAGS = {
+  "--repo": true, "--url": true, "--token": true, "--wait": false, "--timeout": true,
+  "--job": true, "--out": true,
+};
+
+/**
+ * Walk argv as (flag, value) PAIRS. Returns every token that is neither a flag
+ * nor a flag's operand -- i.e. the positionals -- in argv order.
+ *
+ * A flag whose operand is missing or is itself another flag is an error HERE,
+ * at the flag, rather than a value that silently lands somewhere else. Measured
+ * on cb20b79: `f fj runs 19306 --joblogs --out --repo o/r` took "--repo" as the
+ * output directory, wrote the log into a directory literally named `--repo`, and
+ * then grepped it for "o/r" -- exit 0, two silent lies on one command line.
+ */
+function parseFlags(rest) {
+  const positionals = [];
+  const values = {};
+  for (let i = 0; i < rest.length; i++) {
+    const t = rest[i];
+    if (Object.prototype.hasOwnProperty.call(FLAGS, t)) {
+      if (!FLAGS[t]) continue; // a switch: no operand to consume
+      const v = rest[i + 1];
+      // Reject at the flag and name it. Taking the NEXT FLAG as the value is how
+      // `--joblogs --out --repo o/r` saved a log into a directory literally named
+      // `--repo` and then grepped it for "o/r" -- twice wrong, exit 0.
+      if (v === undefined) err(`${t} needs a value`);
+      if (v.startsWith("-")) err(`${t} needs a value, got ${v}`);
+      if (values[t] === undefined) values[t] = v; // first occurrence wins
+      i++; // the operand belongs to the flag; it is never a positional
+      continue;
+    }
+    if (t.startsWith("--")) continue; // unknown flag: not ours to pair
+    positionals.push(t);
   }
-  const p = rest.find((t) => !t.startsWith("-") && !t.includes("=") && t !== "newest" && !/^\d+$/.test(t) && t.includes("/"));
-  return p ? p : repoPathFromCwd();
+  return { positionals, values };
 }
 
+// The <owner>/<repo>, --job filter and --out directory a command was given,
+// from the same walk that produced its positionals. Values and positionals
+// must come from one pass: reading the same argv twice, once by index and once
+// by pairing, is what let one command line mean two things.
+function flagValues(rest) {
+  const { values } = parseFlags(rest);
+  return { repo: values["--repo"], jobFilter: values["--job"], outDir: values["--out"] };
+}
+
+/**
+ * The <owner>/<repo> a command should act on, and where it came from.
+ *
+ * Explicit --repo wins; else a bare owner/repo positional; else the git origin of
+ * the current directory. "from" is what the mismatch guard below is written
+ * against, which is the whole point: a caller who asked for one repo and got
+ * another repo's CI log cannot tell from stdout, so fj has to keep track of
+ * which of the two it used.
+ */
+// Which INSTANCE the request goes to is not this function's business -- it never
+// saw --url. resolveInstance and assertRepoMatchesInstance own that, and every
+// caller runs them as a pair so the pairing cannot be half-applied.
+function repoSelectionArg(rest) {
+  // --repo is resolved HERE and nowhere else, so no command has to know which
+  // flags belong to another command -- that omission is how a repo name used to
+  // leak into cmdJoblogs' grep. joblogs-flag-values.test.mjs pins that this one
+  // function owns the flag instead of a second copy reading it.
+  const explicit = parseFlags(rest).values["--repo"];
+  if (explicit !== undefined) {
+    const v = explicit;
+    // Reject at the flag, and name the offending value. Returning a slashless
+    // value to fail later in parseRepoPath produced "expected
+    // /repos/<owner>/<repo>" -- a message naming neither the flag nor the value.
+    if (!v) err("--repo needs <owner>/<repo>, got nothing");
+    if (v.startsWith("--")) err("--repo needs <owner>/<repo>, got the flag " + v);
+    // Shape only: at least two path components, none of them empty. A third
+    // component is deliberately NOT rejected here. <host>/<owner>/<repo> has
+    // to survive long enough to reach assertRepoMatchesInstance, the only
+    // place that knows which instance this command resolves -- rejecting it
+    // here answered a cross-instance question with a grammar error that named
+    // neither host and pointed the caller at nothing.
+    const parts = v.split("/");
+    if (parts.length < 2 || parts.some((p) => !p)) {
+      err(`--repo needs <owner>/<repo>, got "` + v + `"`);
+    }
+    return { path: v, from: "--repo" };
+  }
+  const p = parseFlags(rest).positionals.find(
+    (t) => !t.includes("=") && t !== "newest" && !/^\d+$/.test(t) && t.includes("/"),
+  );
+  if (p) return { path: p, from: "--repo" }; // a bare token is an explicit ask too
+  return { path: repoPathFromCwd(), from: "git origin" };
+}
+
+function repoPathArg(rest) {
+  return repoSelectionArg(rest).path;
+}
+
+/**
+ * Resolve the repo a command acts on AND the instance it will be fetched from,
+ * in that order, and stop if the two disagree.
+ *
+ * The order is the fix. `actionsClient` is what asks creds for a token, and it
+ * picks the host from cwd, so the pre-fix sequence (`repo -> parse ->
+ * actionsClient`) meant cwd had already won -- and had already complained about
+ * its own missing token -- before the `--repo` value had been read at all.
+ * Measured on cb20b79: with `--repo kensand.net/nucleotide` held constant and
+ * only cwd changed, the three answers were `run 99999991: resource does not
+ * exist`, `no token for github.com` and `no token for codeup.aliyun.com`.
+ *
+ * Both commands that fetch by run id call THIS, so the pairing cannot be
+ * half-applied: it used to be four copy-pasted lines in two functions, and the
+ * copies had already drifted.
+ */
+function resolveRepoForRequest(rest, flagUrl) {
+  const sel = repoSelectionArg(rest);
+  // The run id is not used to decide anything; it makes the guard's two remedy
+  // lines commands you can run instead of patterns you have to complete.
+  assertRepoMatchesInstance(sel, flagUrl, rest.find((x) => /^\d+$/.test(x)));
+  const { owner, repo } = parseRepoPath("/repos/" + sel.path);
+  return { owner, repo, sel };
+}
+
+/**
+ * The instance (host) a request will actually go to, and where it came from.
+ * Same precedence as resolveBaseUrl -- --url, then FORGEJO_URL, then the cwd
+ * clone's git origin -- reported separately, because the difference between an
+ * instance the CALLER named and one fj INFERRED is the whole content of the
+ * guard below.
+ */
+function resolveInstance(flagUrl) {
+  // Same precedence as resolveBaseUrl -- --url, then FORGEJO_URL, then the cwd
+  // clone's git origin -- but keeping WHICH of the three won, because the first
+  // two are things the caller typed or set and the third is inferred from where
+  // they happen to be standing. That distinction is the entire content of the
+  // guard below and it cannot be derived from the URL string. resolveBaseUrl is
+  // called, not duplicated: two precedence rules that can drift is worse than
+  // one that has to be read.
+  const explicit = flagUrl ? "--url" : process.env.FORGEJO_URL ? "FORGEJO_URL" : null;
+  const url = resolveBaseUrl(flagUrl);
+  if (!url) err("no base url (not in a git clone; pass --url https://host or set fj.defaultHost)");
+  return {
+    url,
+    host: hostFromUrl(url),
+    explicit,
+    from: explicit ? explicit : "the git origin of the current directory",
+  };
+}
+
+/**
+ * Guard against the failure this uck can least afford: answering about repo B
+ * while the caller asked for repo A.
+ *
+ * `--repo` picks the REPO. The instance (host) comes from --url, then
+ * FORGEJO_URL, then the cwd clone's git origin, and before this guard the two
+ * never met: the host component of `--repo` was never read, and the request went
+ * to whatever host cwd implied. Measured on cb20b79 with `--repo
+ * kensand.net/nucleotide` held constant and only cwd changed:
+ *
+ *   cwd origin forgejo.kensand.net/kensand.net/nucleotide -> run 99999991: resource does not exist
+ *   cwd origin github.com/kensand/kensand-fcli-ucks       -> no token for github.com
+ *   cwd origin codeup.aliyun.com/kensand/demo-repo        -> no token for codeup.aliyun.com
+ *
+ * The `--repo` value decided nothing in any row; cwd decided all three. On a
+ * single host, `--repo kensand.demo/x/y` reached the server with the host half in
+ * the OWNER slot: `f: API error GetUserByName`.
+ *
+ * The two cases deserve different answers:
+ *
+ *  - `--url` names the instance on the same command line as `--repo`. That is an
+ *    instruction, so honour it: `--url A --repo B/o/r` means `go to A, fetch
+ *    B/o/r` and nothing is being stripped.
+ *  - The instance came from FORGEJO_URL or from cwd while the caller wrote a
+ *    different one into `--repo`. Stop, and name both hosts. FORGEJO_URL is NOT
+ *    treated as an instruction even though it outranks the git origin: it is set
+ *    once for a shell, so it silently outranks the clone you are standing in, and
+ *    letting it license a stripped host would reproduce the fault from the other
+ *    direction.
+ *
+ * Why refuse rather than strip the host and carry on: run ids are per-instance.
+ * The same number on two instances answers with the WRONG RUN, in the right
+ * format, with exit 0, and nothing downstream could tell. A run id is not a
+ * global identifier and fj must not behave as if it were.
+ */
+// runId decides nothing here: it is echoed into the two remedy lines so they
+// come out as commands to run rather than patterns to fill in.
+function assertRepoMatchesInstance(sel, flagUrl, runId) {
+  const asked = String(sel.path);
+  const slash = asked.indexOf("/");
+  const first = asked.slice(0, slash);
+  const repoPart = asked.slice(slash + 1);
+  // <owner>/<repo> has no host, so it means "the instance this command already
+  // resolves": the shape the fleet types every day, untouched by this guard.
+  if (!(first.includes(".") || first === "localhost")) return;
+
+  if (flagUrl) return; // --url chose the instance on this command line; honour it
+
+  // Compare against what the command will ACTUALLY talk to -- resolveBaseUrl,
+  // called with nothing stripped -- because that is the host the caller would be
+  // wrong about, and naming anything else sends them to change the wrong thing.
+  //
+  // FORGEJO_URL is not treated as an instance CHOICE even though it can win that
+  // resolution: it is set once per shell and outranks the directory you are
+  // standing in without ever being asked, so letting it license a stripped host
+  // would reproduce the silent-strip fault from the other direction. It is named
+  // in the message with its value, and the clone's own host is named alongside,
+  // so the caller can tell which of the two to change.
+  const envUrl = process.env.FORGEJO_URL;
+  const target = resolveBaseUrl(null); // FORGEJO_URL, else the git origin, else null
+  const cloneUrl = (() => {
+    delete process.env.FORGEJO_URL;
+    try { return resolveBaseUrl(null); } finally {
+      if (envUrl !== undefined) process.env.FORGEJO_URL = envUrl;
+    }
+  })();
+  if (!target) {
+    // Nothing to talk to, and an instance was named. The generic "not in a git
+    // clone" wording below would never mention the instance the caller asked for.
+    err(
+      "--repo " + asked + " names instance " + JSON.stringify(first) + ", but this", +
+      " command resolves no instance: no --url, no FORGEJO_URL and no git origin", +
+      " here, so " + JSON.stringify(first) + " would not be used as a host." + NL +
+      "      f fj --url " + (/^https?:/.test(asked) ? asked : "https://" + first) + " ... --repo " + repoPart,
+    );
+  }
+  const host = hostFromUrl(target);
+  // A clone is only worth naming when it is there AND it is not the host already
+  // winning; with FORGEJO_URL set outside a repo there is no clone to talk about.
+  const cloneHost = cloneUrl ? hostFromUrl(cloneUrl) : null;
+  const source =
+    envUrl && host === hostFromUrl(envUrl)
+      ? cloneHost && cloneHost !== host
+        ? "FORGEJO_URL=" + envUrl + ", which outranks this directory's git origin (" + cloneHost + ")"
+        : "FORGEJO_URL=" + envUrl
+      : "the git origin of the current directory";
+
+  // Both remedies are complete commands built from what the caller typed.
+  //
+  //  - --url takes a BASE URL and the host is read out of it, so it has to be
+  //    shown with a scheme: "--url https://host" on its own reads as a hostname,
+  //    and the first thing a caller does with that is drop the scheme, which then
+  //    resolves to nothing.
+  //  - <host>/<owner>/<repo> is not a base URL, and the tail after the host is
+  //    not a bare <owner>/<repo>, so "just drop the host" is not an instruction
+  //    the typed line can be edited into. Split it here, print both options in
+  //    full, and carry the run id across when there is one.
+  const want = /^https?:\/\//.test(asked) ? asked : "https://" + first;
+  const here = /:\/\//.test(target) ? target.replace(/\/$/, "") : "https://" + host;
+  const ask = (url, repo) =>
+    runId
+      ? `f fj --url ${url} runs ${runId} --joblogs --repo ${repo}`
+      : `f fj --url ${url} ... --repo ${repo}`;
+  err(
+    "--repo " + asked + " names instance " + JSON.stringify(first) + NL +
+    "  but this command talks to " + JSON.stringify(host) + ", from " + source + "." + NL +
+    " Nothing was fetched, and fj will not strip the host and ask " + repoPart +
+    " of " + host + " either: run ids are per-instance, so an id that exists on" +
+    " both answers with the WRONG RUN, in the right format, with exit 0." + NL +
+    "  want " + first + ":  " + ask(want, repoPart) + NL +
+    "  want " + host + ":  " + ask(here, repoPart),
+  );
+}
 function runLine(r) {
   const sha = String(r.commit_sha || "").slice(0, 8);
   const ref = r.prettyref || r.head_branch || "";
@@ -836,8 +1121,9 @@ async function cmdActionsRuns(sub, rest, flagUrl, flagToken, credsApi, opts) {
   if (i === -1 && sub === "joblogs") return cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts);
   if (sub !== "runs" && sub !== "run") err("usage: f fj runs [newest|<run_id>] [--repo <owner>/<repo>] [--watch] [--joblogs] | f fj runs <run_id> --joblogs [--job <name>] [grep]");
 
-  const repoPath = repoPathArg(rest);
-  const { owner, repo } = parseRepoPath("/repos/" + repoPath);
+  // Repo, instance, pairing -- checked before anything is requested or
+  // downloaded. See resolveRepoForRequest.
+  const { owner, repo } = resolveRepoForRequest(rest, flagUrl);
   const client = await actionsClient(flagUrl, flagToken, credsApi, opts);
   await sdk();
 
@@ -889,10 +1175,10 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   // f fj joblogs <run_id> [--job <name|substring>] [grep] [--out <dir>]
   const idArg = rest.find((t) => /^\d+$/.test(t));
   if (!idArg) err("usage: f fj joblogs <run_id> [--job <name|substring>] [grep] [--out <dir>]");
-  const jobI = rest.indexOf("--job");
-  const jobFilter = jobI !== -1 ? rest[jobI + 1] : null;
-  const outI = rest.indexOf("--out");
-  const outDir = outI !== -1 ? rest[outI + 1] : null;
+  // --job/--out come from the same paired walk that produces the positionals
+  // (parseFlags), never from indexOf(t)+1: one command line must not answer
+  // twice. The index walk is what took "--repo" as the output directory.
+  const { jobFilter, outDir, values } = flagValues(rest);
   // Positional collection must know that a flag CONSUMES its value. The old
   // shape was `rest.filter((t) => !known.has(t)).join(" ")` over a `known` set
   // of the tokens this function happens to have picked up -- which excluded the
@@ -908,22 +1194,32 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   // so nothing failed loudly. `--repo` is not read here at all (repoPathArg
   // does), so neither it nor its operand was ever in `known`. Dropping a flag
   // must drop its operand too.
-  const FLAGS_WITH_VALUE = new Set(["--repo", "--job", "--out"]);
-  const positionals = [];
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i].startsWith("-")) {
-      if (FLAGS_WITH_VALUE.has(rest[i])) i++; // skip this flag's value too
-      continue;
-    }
-    positionals.push(rest[i]);
+  // A value-taking flag consumes its operand; see positionalArgs. The collector
+  // must not have to know which flags exist, because the last version of it only
+  // knew the ones this function happened to read, and --repo (owned by
+  // repoPathArg) was therefore not in the exclusion set: its value stayed in the
+  // positional pile and became the grep pattern.
+  const grep = parseFlags(rest).positionals.filter((t) => t !== idArg).join(" ");
+  // No pattern and no --out is nothing to do, and it used to be nothing to do
+  // AFTER a full download: measured on cb20b79, `f fj joblogs 19306 --out
+  // <dir> --repo <o>/<r>` fetched a 4 862-line log, then printed
+  //   no lines matching /<the repo name>/
+  // and exited 0. A repo name never occurs in its own CI log, so that line is
+  // indistinguishable -- on stdout, on stderr and on exit code -- from "this log
+  // has no failures". It is what three fleet tickets filed as "`f fj --repo` is
+  // broken". Fail before the download, and name the flags involved.
+  if (!grep && !outDir) {
+    err(
+      "nothing to do: pass a grep pattern and/or --out <dir> to keep the raw logs." +
+      (values["--repo"] !== undefined
+        ? ` (a --repo value is an argument, not a pattern: --repo ${values["--repo"]})`
+        : ""),
+    );
   }
-  // The run id is positional but not part of the pattern; --job/--out values
-  // were consumed above by index. What is left, in argv order, is the grep.
-  const grep = positionals.filter((t) => t !== idArg).join(" ");
-  if (!grep && !outDir) err("nothing to do: pass a grep pattern and/or --out <dir> to keep the raw logs");
 
-  const repoPath = repoPathArg(rest);
-  const { owner, repo } = parseRepoPath("/repos/" + repoPath);
+  // Repo, instance, pairing -- checked before anything is requested or
+  // downloaded. See resolveRepoForRequest.
+  const { owner, repo } = resolveRepoForRequest(rest, flagUrl);
   const client = await actionsClient(flagUrl, flagToken, credsApi, opts);
 
   const res = await client.get({
@@ -970,6 +1266,7 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   if (outDir) {
+    if (outDir.startsWith("--")) err(`--out needs a directory, got the flag ${outDir}`);
     fs.mkdirSync(outDir, { recursive: true });
     for (const n of jobFiles) {
       fs.writeFileSync(path.join(outDir, n), files[n]);
@@ -1058,15 +1355,25 @@ export function register(_ctx) {
       // pull out global flags
       let flagUrl = null;
       let flagToken = null;
+      // --repo is advertised for runs/joblogs/pr and, like --url/--token, it is
+      // legal before the subcommand. It was not read here at all: the loop below
+      // pushed it into `pos` as an ordinary token, so a leading --repo shifted
+      // the command slot and `f fj --repo o/r runs 19306` printed the usage
+      // block and exited 0 -- which reads like "you typed the command wrong",
+      // not like "I lost your repo". Reading the log of a CI run is exactly the
+      // case where you are NOT in a clone of the repo that ran it.
+      let flagRepo = null;
       // Opt-in only. The default is a fast failure (see resolveToken); --wait
       // restores blocking so a long-running job can park until a human sets the
       // cred elsewhere. --timeout sets that window; 0 makes --wait a no-op.
       let waitSec = 0;
       const pos = [];
+      const rest2 = []; // global flags typed after the subcommand
       for (let i = 0; i < _.length; i++) {
         const a = _[i];
         if (a === "--url") { flagUrl = _[++i]; continue; }
         if (a === "--token") { flagToken = _[++i]; continue; }
+        if (a === "--repo") { flagRepo = _[++i]; continue; }
         if (a === "--wait") {
           // Accepts a bare --wait (block up to 300s) or --wait 600. A value is
           // only consumed if it is a number, so `f fj --wait push` does not eat
@@ -1076,9 +1383,33 @@ export function register(_ctx) {
           continue;
         }
         if (a === "--timeout") { waitSec = Number(_[++i]); continue; } // deprecated alias
+        if (Object.prototype.hasOwnProperty.call(FLAGS, a)) {
+          // The same global flags, this time sitting where a subcommand would
+          // read them. They are consumed here and re-inserted below, so a
+          // subcommand's own flag scan never sees them: `--url <base> pr 1730`
+          // used to answer "Unknown --url" with a branch-create help block and
+          // exit 0, while the identical command with --url last worked. A global
+          // flag has to be legal in the position a caller would naturally type it.
+          if (FLAGS[a]) {
+            const v = _[i + 1];
+            if (v === undefined) err(`${a} needs a value`);
+            if (v.startsWith("--")) err(`${a} needs a value, got ${v}`);
+            rest2.push(a, v);
+            i++;
+          } else rest2.push(a);
+          continue;
+        }
         pos.push(a);
       }
-      const [cmd, ...rest] = pos;
+      let [cmd, ...rest] = pos;
+      // Subcommand argv = its own tokens + the globals typed after it, in the
+      // order the caller typed them. repoSelectionArg reads --repo from here, so
+      // an explicit global still outranks a stray positional repo token.
+      rest = rest.concat(rest2);
+      // Hand it back to the subcommand in the slot the subcommand already reads.
+      // Unshifted rather than pushed: repoPathArg takes the FIRST --repo, so an
+      // explicit global flag outranks a stray positional repo token downstream.
+      if (flagRepo !== null) rest.unshift("--repo", flagRepo);
       const opts = { waitMs: waitSec * 1000 };
       // The single interface into the credential store. Everything below goes
       // through it; fj holds no lockfile reader, no socket client and no copy of
