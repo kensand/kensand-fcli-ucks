@@ -246,9 +246,27 @@ async function makeClient(url, token) {
 }
 
 // ---- arg helpers ----
+/** Parse a CLI json arg. Strict JSON, or REFUSE.
+ *
+ *  The repair paths were the defect. A bare word synthesized {body:"<word>"};
+ *  the quote-repair fallback rebuilt a near-JSON arg by heuristics and
+ *  case-folded every top-level key — turning {"Do":"merge"} into
+ *  {"do":"merge"}: a body the gate cannot read, answered `[Do]: Required`.
+ *  A dropped payload wearing a gate refusal's face (measured 2026-12-06 on
+ *  POST .../pulls/1751/merge; the sibling lie was POST .../requested_reviewers
+ *  answering 201 with [] while attaching nobody). A wrapper that "understands"
+ *  payloads is a wrapper that drops them: the caller's JSON goes out
+ *  key-for-key, case-for-case, or the argument is refused.
+ *  (Rule owned by core fcli: src/ucks/fj-http.ts.)
+ */
 function parseJsonArg(s) {
   if (!s) return {};
-  try { return JSON.parse(s); } catch { throw new Error("json arg is not valid JSON: " + s.slice(0, 80)); }
+  let obj;
+  try { obj = JSON.parse(s); }
+  catch { throw new Error("json arg is not valid JSON: " + s.slice(0, 80)); }
+  if (!obj || typeof obj !== "object")
+    throw new Error("json arg is not a JSON object: " + s.slice(0, 80));
+  return obj;
 }
 
 // Coerce a parsed param object when it came through as a single JSON string.
@@ -284,19 +302,21 @@ function ensureJsonObject(obj, src) {
 function splitParams(obj, urlTemplate) {
   const path = {};
   const query = {};
+  // THE VERBATIM RULE (core fcli src/ucks/fj-http.ts owns it): the caller's
+  // body goes to the wire key-for-key; the ONE transformation is the
+  // documented one — a body that arrived as a JSON string is parsed once,
+  // because a quoted '{...}' from a command line is the intent to send the
+  // object. A string that is not JSON stays a string body. Loose keys fill
+  // path slots and the query; they NEVER compose a body.
   let body = obj.body;
+  if (typeof body === "string" && body.trim()) {
+    try { body = JSON.parse(body); } catch { /* a real string body */ }
+  }
   const wants = urlTemplate
     ? new Set([...urlTemplate.matchAll(/\{([^{}/]+?)(?:\*)?\}/g)].map((m) => m[1]))
     : null;
   for (const [k, v] of Object.entries(obj)) {
-    if (k === "body") {
-      // A body that arrived as a JSON string (quoted inline arg or -f file)
-      // is the caller's intent to send the parsed object, not a raw string.
-      if (typeof body === "string" && body.trim()) {
-        try { body = JSON.parse(body); } catch { /* keep the string body */ }
-      }
-      continue;
-    }
+    if (k === "body") continue; // handled above; parsed exactly once
     if (!wants) {
       // No template (raw <METHOD> <path> calls): nothing to substitute, so
       // everything except body is a query param and `path` stays empty.
@@ -579,7 +599,7 @@ function usage() {
     "  ls [query]               list/search endpoints (491)\n" +
     "  call <name> [json]       call a named endpoint; json = {key:val,..., body:{...}}\n" +
     "  call <name> -f file      read params from file\n" +
-    "  <METHOD> <path> [json]   raw call, e.g. GET /repos/kensand.net/fcli-ucks\n" +
+    "  <METHOD> <path> [json|-f file]  raw call; a body is sent VERBATIM (strict JSON or refused)\n" +
     "  whoami                   userGetCurrent (needs auth)\n" +
     "  version                  getVersion (no auth)\n" +
     "  urls                     show resolved base url + token source\n" +
@@ -1005,9 +1025,51 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
   if (rawMethod) {
     // raw passthrough: client.<method>({ url: path, query/body, throwOnError:false })
     // A caller-supplied path is already resolved, so there is no template here.
-    const { path: _ignore, query, body } = splitParams(params, null);
+    // THE LAST MILE. This SDK's client chooses the body serializer from the
+    // request's content type; a raw passthrough set none, so the default
+    // (form-urlencoded) ran — and the form encoder drops any object body it
+    // has no field to put it in. Both of the card's lies end here:
+    // {"reviewers":["paw"]} shipped EMPTY and the attach answered 201 with
+    // []; {"Do":"merge"} shipped EMPTY and the gate answered [Do]: Required.
+    // The caller's body therefore goes out as ONE application/json request:
+    //   - an object argument (inline {...} or -f file): the object IS the
+    //     body, whole and verbatim — key case, nesting, arrays intact;
+    //   - key=value pairs: `body=<json>` is the documented body key (parsed
+    //     once by splitParams, verbatim from there), every other key is a
+    //     query param exactly as the shipped path did;
+    //   - nothing passed: no body. Not {}, not "".
+    //
+    // The marker must NOT ride the query string: a GET carries no body, and a
+    // sentinel that leaks into the URL is a wire-visible artifact of our
+    // internals. So it is stripped here, on the single path that reads it.
     const method = rawMethod.toLowerCase();
-    const res = await client[method]({ url: rawUrl, query, body, throwOnError: false });
+    // A body travels only on methods that have one: a GET/HEAD carries none,
+    // and the shipped path addressed object args to the QUERY for those —
+    // `f fj GET /x '{"a":1}'` must keep working exactly as before. The marker
+    // is ours; it is stripped here, the single path that reads it, so no
+    // internal ever rides the wire wearing a query param's face.
+    const argObject = params && params.__fjArgObject === true;
+    const bodyless = method === "get" || method === "head";
+    let body;
+    let query;
+    if (argObject && !bodyless) {
+      const rest = { ...params };
+      delete rest.__fjArgObject;
+      body = rest;
+      query = {};
+    } else {
+      const split = splitParams(params, null);
+      query = split.query;
+      if (query && typeof query.__fjArgObject !== "undefined") delete query.__fjArgObject;
+      body = bodyless ? undefined
+        : Object.prototype.hasOwnProperty.call(params, "body") ? split.body : undefined;
+    }
+    const res = await client[method]({
+      url: rawUrl,
+      query,
+      ...(body === undefined ? {} : { body, headers: { "Content-Type": "application/json" } }),
+      throwOnError: false,
+    });
     return finish(res);
   }
 
@@ -1017,7 +1079,12 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
   const pm = await buildPathMap();
   const urlTemplate = pm.get(name)?.url || null;
   const { path, query, body } = splitParams(params, urlTemplate);
-  const res = await fn({ client, path, query, body, throwOnError: false });
+  // A body composed of ALL the loose params is a GUESSED body — it invented
+  // payloads for some shapes and silently dropped the ones the guess missed.
+  // The caller either passed `body` (verbatim, above) or passed none: then
+  // the SDK gets no body, not `{}`.
+  const hasBody = Object.prototype.hasOwnProperty.call(params, "body");
+  const res = await fn({ client, path, query, ...(hasBody ? { body } : {}), throwOnError: false });
   return finish(res);
 }
 
@@ -1208,8 +1275,57 @@ export function register(_ctx) {
         const rawUrl = rest[0];
         if (!rawUrl) err(`${method} requires a path, e.g. ${method} /repos/kensand.net/fcli-ucks`);
         let params = {};
+        // -f <file>: the one argument form that survives every shell. The raw
+        // path used to ignore it (only `call` read it), so bytes that arrived
+        // intact had no parser on this path. The file's content IS the caller's
+        // body, parsed strictly and passed verbatim.
+        const fiRaw = rest.indexOf("-f");
+        if (fiRaw !== -1) {
+          const file = rest[fiRaw + 1];
+          if (!file) err("-f requires a file path");
+          let rawTxt;
+          try { rawTxt = fs.readFileSync(file, "utf8"); }
+          catch (e2) { err("cannot read " + file + ": " + e2.message); }
+          let parsed;
+          try { parsed = JSON.parse(rawTxt); }
+          catch (e2) { err("" + file + " is not valid JSON: " + e2.message); }
+          params = ensureJsonObject(parsed, file);
+          params.__fjArgObject = true; // a file's object IS the body, whole
+          rest.splice(fiRaw, 2);
+        }
         const maybeJson = rest[1];
-        if (maybeJson && maybeJson.trim().startsWith("{")) params = parseJsonArg(maybeJson);
+        if (maybeJson) {
+          // Strict parse, reported the uck's way: err() prints and exits 1, so
+          // a refused argument never reaches the wire. The shipped branch
+          // passed the string through UNPARSED — {"Do":"merge"} arrived at the
+          // gate as nothing and answered [Do]: Required — and its sibling
+          // heuristics GUESSED bare words into {body:"<word>"}. Both guesses
+          // are gone: a body is a JSON object, inline or -f, or the call is
+          // REFUSED. key=value pairs stay on this path (they address the query
+          // and, via `body=<json>`, the body — see cmdCall).
+          if (!maybeJson.trim().startsWith("{") && !maybeJson.includes("="))
+            err(`${method} body must be a JSON object ('{...}'), a -f file, or key=value pairs; refusing to guess what ${JSON.stringify(maybeJson.slice(0, 40))} means`);
+          if (maybeJson.trim().startsWith("{")) {
+            let parsed;
+            try { parsed = parseJsonArg(maybeJson); }
+            catch (e3) { err("json arg rejected: " + e3.message); }
+            params = ensureJsonObject(parsed, "json arg");
+            params.__fjArgObject = true; // an inline object arg IS the body, whole
+          } else {
+            for (const tok of [maybeJson, ...rest.slice(1)]) {
+              if (tok === "-f" || tok.startsWith("--")) continue;
+              const eq = tok.indexOf("=");
+              if (eq <= 0) continue;
+              const k = tok.slice(0, eq);
+              const rawV = tok.slice(eq + 1);
+              let v = rawV;
+              if (rawV !== "" && /^[[{\d-]|^(true|false|null)$/.test(rawV)) {
+                try { v = JSON.parse(rawV); } catch { /* keep as string */ }
+              }
+              params[k] = v;
+            }
+          }
+        }
         return cmdCall(null, params, rawUrl.startsWith("/") ? rawUrl : "/" + rawUrl, method, credsApi, opts);
       }
 
