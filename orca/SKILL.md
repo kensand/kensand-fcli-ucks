@@ -1,56 +1,137 @@
+---
+name: f-orca
+description: Drive Orca (bots, items, workers, worktrees, automations) from the CLI with `f orca` — terse one-fact-per-line rows plus faithful raw passthrough, instead of re-reading the 433-command `orca --help` surface.
+---
+
 # f orca — the Orca CLI, terse
 
-An uck that wraps the `orca` CLI so an agent can drive bots, items, workers, worktrees and
-automations without re-deriving a huge `--help` surface every call. Reshaped commands read the
-CLI's OWN `--json` output, never its prose. Anything not reshaped is byte-exact raw passthrough.
+`orca` is enormous (433 commands, several pages of help per verb) and its human
+output is long prose. This uck is a thin front end: the handful of verbs an agent
+calls constantly get reshaped into one-fact-per-line rows, and **everything else
+is raw passthrough**, so nothing in Orca is unreachable. Zero deps, no
+credentials — it talks to the same runtime `orca` does.
+
+Binary: `$ORCA_CLI_COMMAND` if set, else `orca` on PATH. Requires a running Orca
+runtime (`orca status` to check).
 
 ## Commands
 
 ```
-f orca who                          this chat's bot/agent/session + this server
-f orca bots                         bots: name, agent, purpose, id address
-f orca chats [--bot <n>] [--all]    chats: title, last asked, last said
+f orca who                          bot / agent / workspace / session / server
+f orca bots                         bots: name, agent, state, id address, purpose
+f orca chats [--bot <n>] [--all]    chats: id, home/open, title, last asked, last said
 f orca status [--raw]               one screen: server, bots, open items, live work
-f orca item [ls|new|show|set|done|cancel|comment|link|reassign]
+f orca item [ls|new|show|set|done|cancel|comment]
 f orca work [ls] [--bot <n>]        work a bot started: state, PR, age, source
-f orca worker <start|send|list>     wraps `orca orchestration ...`
-f orca connectors [--offer <svc>]
+f orca worker <start|send|list>     `orca orchestration worker-start|send|worker-list`
+f orca connectors [--offer <svc>]   which tool each service uses, who it acts as
 f orca ps [--since <age>] [--limit <n>]
-f orca automations <verb> ...       ls|show|create|edit|remove|run|runs|cancel-run|
-                                    watch-pr|trigger-options
-f orca <anything else>              raw passthrough (433 commands stay reachable)
+                                    worktrees + each open agent and what it was asked
+f orca automations <verb>           ls|show|create|edit|remove|run|runs|cancel-run|
+                                    watch-pr|trigger-options (flags verbatim)
+f orca <anything else>              raw passthrough to `orca ...`
 ```
 
-## The exit-code contract (this is the important part)
+`--json` on any reshaped command prints the CLI's **own** payload instead of the
+terse rows. Exit codes: `0` the CLI answered · `1` it refused or failed · `2`
+usage — see "Two exit-code rules" below.
 
-**The upstream `orca` CLI's exit codes do not describe its results.** Measured:
-`orca bot item show <n>` and `orca bot connectors` exit **1 while returning `ok: true` payloads**.
+## What each one actually gave me (real output, this machine)
 
-So:
+```
+$ f orca who
+bot: Maw  address: bot:Maw  id: bot:144dfe6f-2942-4f16-849c-7bd448278f48
+agent: pi
+workspace: searobin  branch: agent/searobin  path: /home/kenny/orca/workspaces/kensand-fcli-ucks/searobin
+orca session: orca_session_id:2025ff84-…  live: true
+server: local  runtime: 01067454-…  appVersion: 1.4.299  state: ready
 
-- **Reshaped commands** (`who`, `bots`, `chats`, `status`, `item ls|show`, `work`, `ps`, ...) exit
-  `0` when the payload says `ok: true`, and non-zero only when the payload actually failed or could
-  not be parsed. Do not "fix" this to mirror the CLI.
-- **Raw passthrough keeps the CLI's own exit status**, byte for byte, because a caller piping
-  passthrough output expects the CLI's semantics.
+$ f orca bots
+bot:Maw  pi  active  bot:144dfe6f-…  chats:1
+  Maw: Maw is kenny's primary bot: he spots work across kenny's projects…
 
-Practical rule when using plain `orca` by hand: **read the payload, never the status code.**
+$ f orca item ls --bot Maw --all
+#1  in_progress  Add an f orca uck to kensand-fcli-ucks  for:Maw  links:1  7m
+counts: 1 in_progress
 
-## Flags are split into two kinds, on purpose
+$ f orca work ls --bot Maw
+ctx_0907038ac880  working  Add f orca uck  pi  wt:searobin  from:Home  7m
 
-`has(flag)` (aka `bool`) means "was seen"; `value(flag)` returns the value only for flags the uck
-treats as value-taking (`OUR_VALUE_FLAGS`). One set for both made `--bot Maw` answer true for
-`--all`, silently dropping flags on every guarded branch. If you add a value-taking flag, add it to
-`OUR_VALUE_FLAGS` or it will read as a boolean.
+$ f orca status
+server: local  runtime ready  app running pid 2658437  v1.4.299
+this session: orca_session_id:2025ff84-…  live: true
+bots: 1 (Maw)
+my items: 1 open
+  #1  in_progress  Add an f orca uck to kensand-fcli-ucks  7m
+live work: 1
+  ctx_0907038ac880  working  Add f orca uck  searobin  7m
+workers live: 1
+  ctx_0907038ac880  ready/in_progress  pi  local
+worktrees: 5 (2 with live agents)
+  cichlid  active  32m
+  searobin  bot:Maw  working  7m
+```
 
-## Orca exit codes that are normal-but-confusing
+## Gotchas worth knowing (all measured, not inferred)
 
-- `bot item show` / `bot connectors`: exit 1, `ok: true` (see above).
-- `bot item|work|chats` need `--bot <name>` outside a bot chat; `bot item add` is refused for
-  non-bot callers.
-- `bot item cancel` requires `--reason`.
-- `bot item set --comment` only applies **with** `--status`; to add a comment alone use
-  `bot item comment`.
+- **Two exit-code rules, and both are deliberate.** A reshaped command exits
+  `0` when the CLI answered (`ok: true`) and `1` when it refused. Upstream is not
+  that consistent: `orca bot item show 1 --bot Maw` and `orca bot connectors`
+  both **exit 1 while returning a complete, successful payload**, so copying the
+  CLI's status would report a good answer as a failure. Raw passthrough keeps the
+  CLI's own exit code instead, since there you asked for that command.
+- **`--bot <name>` is required unless the CLI already knows whose chat this is.**
+  `orca bot item list` / `bot work list` / `bot chats` refuse with
+  `Name the bot with --bot, or run this from the bot's chat.` from a plain
+  terminal. `f orca status` fills it in when exactly one bot exists.
+- **`item new` / `item set` / `item done` only work from a bot's own chat.**
+  From a worker terminal the CLI answers `Only a bot writes items, from one of its
+  own chats.` — that is the CLI's authorisation rule, not a bug here; the uck
+  passes it through verbatim so you see the real reason.
+- **`f orca who` does not trust `orca worktree current`.** Run from a directory
+  that is not an Orca workspace, `worktree current` still returns *some*
+  worktree instead of failing, so `who` matches `process.cwd()` against
+  `worktree ps` paths and says `workspace: not Orca-managed (<cwd>)` when
+  nothing contains it.
+- **`ps` tells you which hosts it did NOT look at.** A paired server listed under
+  `hosts NOT covered` may still have workspaces; an empty answer is not evidence
+  of absence. The row cap is shared across hosts.
+- Item statuses are `planned|in-progress|waiting|needs-you|done|canceled`.
+  `--status open` is rejected by the CLI; pass the names.
+- `f orca` with no args prints usage and exits `2`. Errors are always ONE line
+  beginning `f orca: ` — never a usage wall.
+
+## Passthrough: what is reshaped and what is not
+
+Reshaped (from the CLI's own `--json`, never from prose): `who`, `bots`, `chats`,
+`status`, `item ls`, `item show`, `work ls`, `ps`, `connectors`, `automations ls`.
+
+Everything else — `artifacts`, `repo`, `terminal`, `tab`, `plugin`, `gmail`,
+`automations create|watch-pr`, `orchestration check|task-*|worker-show`, and all
+~400 other verbs — is `spawnSync(orca, argv, { stdio: "inherit" })`: byte-exact
+output, the CLI's exit code, no injected defaults. That is deliberate: mirroring
+433 commands here would be stale before it shipped, and any reshape of a TTY
+writer or of output a caller parses is a place to lose bytes.
+
+`f orca worker start|send|list` and `f orca automations <verb>` forward your
+flags **verbatim** and do no validation of their own — the CLI's own error is
+what you get, which is the error that is actually true.
+
+## Why it forces `--json` on the reshaped verbs
+
+The terse rows are built from the machine-readable payload. Reading the prose
+help instead yields an *empty* result rather than an error, and an empty result
+on a discovery command reads as "there is nothing" — the first build of this uck
+printed `no bots on this server` right next to an `orca bot list` that had just
+printed a bot. So a reshape always asks for `--json`; `--json` from you means
+"print that payload instead of my rows".
+
+## Tests
+
+`node --test orca/test/` — 13 tests, offline: a fake `orca` records the argv the
+uck forwards, which is what pins flag fidelity (`--json` reaches the CLI, a value
+flag never lights up an unrelated boolean flag, passthrough is untouched) and
+what fails when those regress.
 
 ## Provider routing (two pi providers, same model)
 
@@ -58,9 +139,28 @@ treats as value-taking (`OUR_VALUE_FLAGS`). One set for both made `--bot Maw` an
 
 - **fennec** — `10.1.0.6:8000`, radiance, **tensor-parallel across 4 cards** (~31 GiB each). Fast,
   power hungry. Exposes reasoning efforts `none|minimal|low|medium|xhigh`.
-- **guanaco** — `10.1.0.7:8000`, sglang, single server. Slower, energy efficient. Does **not**
-  expose a capability/effort list, so do not assume an effort flag works there.
+- **guanaco** — `10.1.0.7:8000`, sglang, single server. Slower, energy efficient. Exposes **no**
+  capability/effort list, so do not assume an `--effort` value works there.
 
-Because the model id is identical, `--model` is what switches machines: pass `--model guanaco/ai`
-to run a worker on guanaco, `--model fennec/ai` for fennec. Omitting it inherits the launching
-session's provider — which is fennec for Maw's own chat today, so "default" is the expensive box.
+Same model id means `--model` is what switches machines: `--model guanaco/ai` runs a worker on the
+efficient box, `--model fennec/ai` on the fast one. Omitting it inherits the launching session's
+provider — which is fennec for Maw's own chat (`$PI_PROVIDER`), so "default" is the expensive box.
+
+## Flag handling: `bool` and `value` are not synonyms
+
+`a.bool(n)` means "flag n was seen"; `a.value(n)` returns a value only for flags in
+`OUR_VALUE_FLAGS`. The first version kept one set for both, so `--bot Maw` answered true for
+`--all` and silently dropped the flag on every guarded branch. **Any new value-taking flag must be
+added to `OUR_VALUE_FLAGS`** or it reads as a boolean.
+
+## Orca CLI quirks worth knowing (all measured)
+
+- `bot item cancel` requires `--reason`; `bot item set --comment` only applies **with** `--status`
+  (to comment alone, use `bot item comment`).
+- `orca automations create` has **no `--prompt-file`** (unlike `bot reply --text-file`): long prompts
+  go in as `--prompt "$(cat file)"`.
+- `bot item|work|chats` need `--bot <name>` outside a bot chat; `bot item add` is refused for non-bot
+  callers.
+- `--status` takes `planned|in-progress|waiting|needs-you|done|canceled` (not `open`).
+- `item show --json` puts `version` deep in the payload — grep for `"version"`, do not assume line
+  order when scripting `--expected-version`.
