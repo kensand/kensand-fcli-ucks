@@ -164,3 +164,67 @@ added to `OUR_VALUE_FLAGS`** or it reads as a boolean.
 - `--status` takes `planned|in-progress|waiting|needs-you|done|canceled` (not `open`).
 - `item show --json` puts `version` deep in the payload — grep for `"version"`, do not assume line
   order when scripting `--expected-version`.
+
+## Secrets and credentials (rules learned the expensive way, 2026-12-08)
+
+A leaked credential cannot be un-leaked by deleting the file that held it, so the job here is to never
+print one, and to identify one **by hash** when you must tell secrets apart.
+
+**Never read a credential file with a field split or a `cat`.** `~/.git-credentials` is one
+`https://USER:TOKEN@host/path` per line, so `awk -F: '{print $3}'` prints a live token plus the host, and
+an off-by-one field index is how a real PAT ended up in a chat transcript today. The safe shapes are:
+
+```sh
+# BAD - prints a whole credential
+awk -F: '{print $3}' ~/.git-credentials
+cat ~/.git-credentials
+
+# GOOD - host and a truncated prefix only
+python3 - <<'PY'
+import re
+for i, l in enumerate(open('/home/kenny/.git-credentials'), 1):
+    host = re.search(r'@([^/]+)', l)
+    tok  = re.search(r':([A-Za-z0-9_\-]{40,})@', l)
+    if tok: print(i, host.group(1), tok.group(1)[:8] + '...', 'len', len(tok.group(1)))
+PY
+```
+
+**Tell secrets apart by digest, never by printing them.** `sha256(value)[:12]` answers "is the leaked
+string the same as creds entry X?" with zero exposure. That is how today's leak was identified as the
+`gh-fcli` value without ever echoing it.
+
+**Never interpolate a secret into argv, a URL, or a committed file.** `git push` with an inline token puts
+it in the process list and the shell history. Use a per-invocation helper instead:
+
+```sh
+git -c credential.helper=/path/to/helper.sh push   # helper prints protocol/host/username/password
+```
+
+**`f creds get --raw` still REDACTS.** Without `--secrets` it returns a placeholder, so a comparison done
+without it silently compares a fake string and yields a confident wrong verdict.
+
+**GitHub credentials are ORG-scoped, not read/write.** `gh-token` writes `kensand/*` and is 403 on
+`fclidev/*`; `gh-fcli` writes `fclidev/*` and is 403 on `kensand/*`. Both authenticate as `kensand`.
+`f gh` defaults to `gh-token`, so a write to `fclidev` needs `--token` with `gh-fcli`. A 403 from a
+fine-grained PAT is a **scope** signal, not a "read-only token" signal.
+
+**A permission field is not enforcement, and neither is one transcript.** `permissions: {admin:true, push:true}` and a readable
+`branches/main/protection` describe the ROLE your token appears to have, not what the server lets you do.
+The decisive test for git write is `push --dry-run <remote> <sha>:refs/heads/<branch>` (or a throwaway
+branch you then delete); the decisive test for protection is tripping it. Two wrong "it can/would bypass X"
+claims today both came from reading a field instead of the wire.
+
+**The cheap, non-mutating way to ask "can this PAT act on this repo?"** is a `DELETE` on a ref that does
+not exist. The reply distinguishes a scope refusal from a missing object, and it cannot change anything:
+
+```
+gh-token  kensand/kensand-fcli-ucks  422 Reference does not exist      <- can act here
+gh-token  fclidev/fcli               403 Resource not accessible ...   <- cannot see this repo
+gh-fcli   kensand/kensand-fcli-ucks  403 Resource not accessible ...   <- cannot see this repo
+gh-fcli   fclidev/fcli               422 Reference does not exist      <- can act here
+```
+
+Use it instead of guessing from a `permissions` block or from a git-side 403: **GitHub's git-over-HTTPS 403
+names a PRINCIPAL ("denied to kensand"), not a credential**, and every one of your PATs authenticates as
+`kensand` — so a git 403 can never tell you *which* token failed. Attribute a failure only to something you
+can observe.
