@@ -33,7 +33,8 @@ f orca <anything else>              raw passthrough to `orca ...`
 ```
 
 `--json` on any reshaped command prints the CLI's **own** payload instead of the
-terse rows. Exit codes: `0` ok · `1` the wrapped command failed · `2` usage.
+terse rows. Exit codes: `0` the CLI answered · `1` it refused or failed · `2`
+usage — see "Two exit-code rules" below.
 
 ## What each one actually gave me (real output, this machine)
 
@@ -73,6 +74,12 @@ worktrees: 5 (2 with live agents)
 
 ## Gotchas worth knowing (all measured, not inferred)
 
+- **Two exit-code rules, and both are deliberate.** A reshaped command exits
+  `0` when the CLI answered (`ok: true`) and `1` when it refused. Upstream is not
+  that consistent: `orca bot item show 1 --bot Maw` and `orca bot connectors`
+  both **exit 1 while returning a complete, successful payload**, so copying the
+  CLI's status would report a good answer as a failure. Raw passthrough keeps the
+  CLI's own exit code instead, since there you asked for that command.
 - **`--bot <name>` is required unless the CLI already knows whose chat this is.**
   `orca bot item list` / `bot work list` / `bot chats` refuse with
   `Name the bot with --bot, or run this from the bot's chat.` from a plain

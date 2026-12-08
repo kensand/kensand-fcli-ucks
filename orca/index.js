@@ -68,6 +68,14 @@ const USAGE =
   "exit: 0 ok · 1 wrapped command failed · 2 usage\n";
 
 // ---- output ----
+// Exit-code contract, chosen deliberately: `f orca` exits 0 when the wrapped verb
+// ANSWERED (ok:true) and 1 when it REFUSED (ok:false / transport failure). That
+// is stricter than upstream, and on purpose — measured, `orca bot item show 1
+// --bot Maw` and `orca bot connectors` both exit 1 while returning a complete
+// successful payload, so copying the CLI's status would make a good answer look
+// like a failure. `f orca <raw passthrough>` keeps the CLI's own status verbatim
+// instead, because there the caller asked for that command, not for this uck's
+// verdict.
 function out(s) {
   if (s == null || s === "") return;
   process.stdout.write(String(s).endsWith("\n") ? String(s) : String(s) + "\n");
