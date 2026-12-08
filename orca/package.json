@@ -1,0 +1,10 @@
+{
+  "name": "kensand-fcli-ucks-orca",
+  "type": "module",
+  "description": "f orca: the Orca CLI, terse (bots, chats, items, work, workers, worktrees, automations, raw passthrough)",
+  "main": "index.js",
+  "keywords": [
+    "fcli-uck"
+  ],
+  "license": "MIT"
+}
