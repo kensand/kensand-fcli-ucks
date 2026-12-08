@@ -13,7 +13,7 @@
 //   f orca who                      who this chat runs as + this server
 //   f orca bots                     list bots: name, agent, purpose, id address
 //   f orca chats [--bot <n>]        chats: title + last ask/answer
-//   f orca status [--raw]           one screen: server, bots, my items, live work
+//   f orca status [--raw]           one screen: server, bots, open items, live work
 //   f orca item [ls|new|show|set|done|cancel|comment]
 //   f orca work [ls]                the work a bot started
 //   f orca worker <start|send|list> orchestration passthrough, flags verbatim
@@ -47,7 +47,7 @@ const USAGE =
   "  who                          this chat's bot/agent/session + this server\n" +
   "  bots                         bots: name, agent, purpose, id address\n" +
   "  chats [--bot <n>] [--all]    chats: title, last asked, last said\n" +
-  "status [--raw]                 one screen: server, bots, my items, live work\n" +
+  "  status [--raw]               one screen: server, bots, open items, live work\n" +
   "                               --raw = \`orca status\` verbatim\n" +
   "  item [ls|new|show|set|done|cancel|comment]\n" +
   "                               ls [--all] [--status <s>] [--bot <n>]\n" +
@@ -354,7 +354,7 @@ function cmdStatus(a, rest) {
   if (!itemsR.ok) lines.push(`items: ${itemsR.error}`);
   else {
     const items = (itemsR.result.items || []).filter((i) => i.status !== "done" && i.status !== "canceled");
-    lines.push(`my items: ${items.length} open`);
+    lines.push(`items: ${items.length} open`);
     for (const i of items.slice(0, 8)) lines.push(`  #${i.number}  ${i.status}  ${clip(i.title, 60)}  ${age(i.updatedAt)}`);
     if (items.length > 8) lines.push(`  +${items.length - 8} more (f orca item ls)`);
   }

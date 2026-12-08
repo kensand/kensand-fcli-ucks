@@ -20,7 +20,7 @@ runtime (`orca status` to check).
 f orca who                          bot / agent / workspace / session / server
 f orca bots                         bots: name, agent, state, id address, purpose
 f orca chats [--bot <n>] [--all]    chats: id, home/open, title, last asked, last said
-f orca status [--raw]               one screen: server, bots, my items, live work
+f orca status [--raw]               one screen: server, bots, open items, live work
 f orca item [ls|new|show|set|done|cancel|comment]
 f orca work [ls] [--bot <n>]        work a bot started: state, PR, age, source
 f orca worker <start|send|list>     `orca orchestration worker-start|send|worker-list`
