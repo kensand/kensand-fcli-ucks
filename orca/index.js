@@ -231,6 +231,47 @@ function parse(tokens) {
 // bot. So: force `--json` for every reshape, and drop the user's own `--json`
 // token so it is not forwarded twice (the CLI rejects a duplicate flag).
 const JSON_FLAG = ["--json"];
+// "Was this flag given a VALUE on the raw token stream?" — the predicate the raw
+// passthrough guards need, and the one `parse()` cannot give them.
+//
+// WHY THIS EXISTS WHEN `has()` DOES. parse() only assigns values to flags listed in
+// OUR_VALUE_FLAGS, and a raw-path verb must NOT list its flags there (consuming a
+// value token would rewrite an argv this uck does not own — see the comment on that
+// set). So for a raw-path flag `a.value(n)` is undefined forever, and `a.has(n)` is
+// not a fix either: it is defined as `vals[n] !== undefined`, which is exactly
+// `value(n) !== undefined`, so it is undefined too. A guard built on either can only
+// ever answer "no" — which is how `item new --title` ended up validated by a regex
+// that matched the bare token instead of the value. `a.bool(n)` is the other wrong
+// tool: it reads `seen`, so it is true for every one of those cases, good and broken
+// alike, and the comment atop parse() exists precisely because `seen` means "a flag
+// token appeared", never "this flag got a value".
+//
+// So the answer comes from the tokens themselves. What counts as a value was measured
+// against `orca bot item add --title …` (the auth wall is DOWNSTREAM of flag parsing,
+// so reaching "Only a bot writes items" proves the value was accepted):
+//   --title=x            accepted   → an inline `=` form is a value
+//   --title=             "Missing required --title" → an empty inline form is not
+//   --title -            accepted   → a single short dash IS a value
+//   --title -file        accepted   → ditto (every text flag has a -file twin)
+//   --title -x           accepted   → ditto
+//   --title --done-means "--title requires a value; it was passed with none." → a
+//                          following LONG flag is not a value; it is the shipped bug
+//   --title --           "Unknown flag --" → the end-of-flags marker is not a value
+function flagHasValue(tokens, name) {
+  const long = `--${name}`;
+  const inline = `${long}=`;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === long) {
+      const next = tokens[i + 1];
+      // A value is anything that is not another long flag (and not bare `--`).
+      if (next !== undefined && !(next.startsWith("--") && next.length > 2)) return true;
+    } else if (t.startsWith(inline) && t.length > inline.length) {
+      return true;
+    }
+  }
+  return false;
+}
 // `--json` means "give me the payload". cap() already folded an envelope error
 // into one `f orca: ` line. What it captured is the CLI's own `result` object, so
 // it is printed straight from the parent — no re-invocation, no re-serialization
@@ -483,7 +524,22 @@ function cmdItem(a, rest, tokens) {
   }
   if (sub === "new" || sub === "add") {
     const body = tokens.slice(1);
-    if (!/--title(\s|$)/.test(body.join(" ")) && !a.value("title"))
+    // THE DEFECT WAS AN UNSATISFIABLE GUARD, NOT A WRONG PREDICATE.
+    // Upstream's contract is `orca bot item add --title <text> [...]`, so the flag is
+    // satisfied only by a VALUE, and a valueless `--title` is a usage error this uck
+    // should own (exit 2) rather than forward for the CLI to reject (exit 1 — the
+    // wrong layer, with the wrong exit code for a usage error). The old guard could
+    // never see that difference: `title` is deliberately absent from OUR_VALUE_FLAGS
+    // because these verbs are raw passthrough, so `a.value("title")` was dead code and
+    // only the `/--title(\s|$)/` branch ran — and that pattern matches a BARE
+    // `--title`, so it checked the token, not the value its own message demands.
+    // Measured on the broken build: `f orca item new --title --done-means x` was waved
+    // through and the operator got upstream's "--title requires a value; it was passed
+    // with none." Swapping in `a.has("title")` — the fix this bug was reported with —
+    // changes nothing, because has() ≡ value() ≠ undefined; it would also newly REJECT
+    // `--title=x`, which upstream accepts. See flagHasValue() for the measured truth
+    // table this guard now implements.
+    if (!flagHasValue(body, "title"))
       usageErr("item new needs --title <text> (optional --done-means <text>, --description <markdown>)");
     raw(["bot", "item", "add", ...body]);
     return;

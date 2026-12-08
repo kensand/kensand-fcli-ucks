@@ -81,11 +81,6 @@ test("item cancel without --reason is still refused, and never reaches the CLI",
   assert.ok(!/needs --reason/.test(ok.stderr), `blamed the caller for a supplied flag: ${ok.stderr.trim()}`);
 });
 
-// Measured: `f orca item new --title --done-means` accepts "title was provided"
-// and forwards `--title --done-means` to the CLI, which answers "--title requires
-// a value; it was passed with none." That is the adjacent --title defect (its fix
-// is the trivial `a.has("title")`), deliberately NOT folded into this PR.
-//
 // Values with spaces and values that LOOK like flags are the two ways a
 // value-flag set goes wrong in the other direction (eating too much, or too
 // little). `--force` is upstream's own boolean sibling; it must survive as a flag
@@ -103,13 +98,26 @@ test("--reason keeps a multi-word value and does not eat the following boolean",
 // same file it guards. Deriving them from source is what makes this catch the
 // next omission; asserting `reason` alone would only ever re-prove this one.
 const src = fs.readFileSync(INDEX, "utf8");
-const declared = [...src.matchAll(/const OUR_VALUE_FLAGS = new Set\(\[([^\]]*)\]\)/g)][0][1]
+// Derive the facts from CODE, never from prose. This file's own comments quote the
+// patterns they describe (`a.value("reason")`, `a.value("title")`) as evidence, so a
+// scan over the raw file reads a paragraph about a defect as the defect. Measured: with
+// comments included, this scan reported a live `title` read after that read had already
+// been deleted from the code. Strip line comments first, then assert.
+const code = src
+  .split("\n")
+  .filter((l) => !/^\s*\/\//.test(l))
+  .join("\n");
+const declared = [...code.matchAll(/const OUR_VALUE_FLAGS = new Set\(\[([^\]]*)\]\)/g)][0][1]
   .split(",")
   .map((s) => s.replace(/["\s]/g, ""))
   .filter(Boolean);
-const readByReshape = [...src.matchAll(/a\.value\(\s*"([a-z][a-z0-9-]*)"\s*\)/g)].map((m) => m[1]);
+const readByReshape = [...code.matchAll(/a\.value\(\s*"([a-z][a-z0-9-]*)"\s*\)/g)].map((m) => m[1]);
+// `has()` is included because for a raw-path flag it is exactly as unreadable as
+// `value()` (`has(n) === vals[n] !== undefined`), so a guard written with either is
+// equally unsatisfiable. Scanning only `value()` would let the bug return wearing `has`.
+const readByGuard = [...code.matchAll(/a\.(?:value|has)\(\s*"([a-z][a-z0-9-]*)"\s*\)/g)].map((m) => m[1]);
 // Only the `--flag <value>` forms inside the USAGE string count as advertised.
-const usageBlock = (src.match(/const USAGE =([\s\S]*?);/) || ["", ""])[1];
+const usageBlock = (code.match(/const USAGE =([\s\S]*?);/) || ["", ""])[1];
 const advertised = [...usageBlock.matchAll(/--([a-z][a-z0-9-]*)\s*</g)].map((m) => m[1]);
 
 // The invariant is about CONSUMABILITY. Flags this uck forwards VERBATIM (raw
@@ -119,43 +127,44 @@ const advertised = [...usageBlock.matchAll(/--([a-z][a-z0-9-]*)\s*</g)].map((m) 
 // forbidden combination is READ + UNLISTED: a.value() is then permanently
 // undefined, so any guard on it is unsatisfiable. That is how --reason broke.
 //
-// KNOWN-PENDING LEDGER — findings NOT fixed in this PR, listed so the invariant
-// can be green without hiding them. This is the opposite of a whitelist: each
-// entry is a named defect, and an entry may only be removed by fixing the flag.
+// KNOWN-PENDING LEDGER — findings NOT fixed in the PR that added this file, listed so
+// the invariant can be green without hiding them. This is the opposite of a whitelist:
+// each entry is a named defect, and an entry may only be removed by fixing the flag.
 // An exception that merely covered the shipped defect is how parse.test.mjs came
 // to pass 13/13 while `item cancel` was unreachable, so a silent whitelist here is
 // the failure mode this file exists to prevent.
+//
+// EMPTY. It previously held `title`, whose defect is now fixed: the `item new` guard
+// no longer reads `a.value("title")` (dead on a raw-path flag) at all, so the
+// READ + UNLISTED combination this ledger existed to excuse is gone by construction.
+// That fix is guarded in orca/test/item-new-title.test.mjs, which asserts the guard
+// site never goes back to `a.value("title")`/`a.has("title")` — so leaving an entry
+// here would now be a false claim about the code, which is worse than no ledger.
 const READ_FORWARDED_EXCEPTIONS = new Set([
-  // title: advertised by usage, forwarded verbatim by the raw `item add` path, and
-  // read by a.value("title") in the `item new` guard anyway. That read is dead code:
-  // an unlisted flag never gets a value, so it is undefined and only the /--title/
-  // regex branch fires. Measured consequence — `f orca item new --title --done-means`
-  // reports "title was provided" and forwards `--title --done-means`, which upstream
-  // refuses with "--title requires a value; it was passed with none." Fix is the
-  // trivial a.has("title"); a different mechanism from the `reason` fix, so the PR
-  // reports it rather than folding it in.
-  "title",
+  // Intentionally empty. Add an entry ONLY for a flag that is genuinely read by a
+  // reshape while absent from OUR_VALUE_FLAGS, and name the defect beside it.
 ]);
 
 // Second, DIFFERENT axis: flags advertised by usage that this uck forwards VERBATIM
 // on a raw path. These are legitimately absent from OUR_VALUE_FLAGS — consuming
 // their values would rewrite an argv this uck does not own. Measured forwarding
 // correctly while unlisted: `item comment --text`, `item new --done-means`,
-// `item new --description`. `title` appears in BOTH sets, which is precisely the
-// finding: it is forwardable, yet a reshape reads it.
+// `item new --description`. `title` used to appear in BOTH sets, which was precisely
+// the finding (forwardable, yet read by a reshape); the guard no longer reads it, so
+// it now belongs to this set alone.
 const FORWARDED_VERBATIM = new Set(["title", "done-means", "description", "text"]);
 
 test("every value flag a reshaped verb reads is consumable", () => {
-  const missing = [...new Set(readByReshape)]
+  const missing = [...new Set(readByGuard)]
     .filter((n) => !declared.includes(n))
     .filter((n) => !READ_FORWARDED_EXCEPTIONS.has(n));
   assert.deepEqual(
     missing,
     [],
-    `a.value() reads flags the set does not consume, so they are ALWAYS undefined and any guard on them is unsatisfiable: ${missing.join(", ")}`,
+    `a.value()/a.has() read flags the set does not consume, so they are ALWAYS undefined and any guard on them is unsatisfiable: ${missing.join(", ")}`,
   );
   // Sanity: the derivation is not silently matching nothing.
-  assert.ok(readByReshape.length >= 8, `expected the source scan to find value-flag reads, got ${readByReshape.length}`);
+  assert.ok(readByGuard.length >= 8, `expected the source scan to find value-flag reads, got ${readByGuard.length}`);
 });
 
 test("OUR_VALUE_FLAGS has no member no reshaped verb reads", () => {

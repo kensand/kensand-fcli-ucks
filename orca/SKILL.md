@@ -153,6 +153,28 @@ provider — which is fennec for Maw's own chat (`$PI_PROVIDER`), so "default" i
 `--all` and silently dropped the flag on every guarded branch. **Any new value-taking flag must be
 added to `OUR_VALUE_FLAGS`** or it reads as a boolean.
 
+That last rule is true ONLY for a flag a reshaped verb consumes, and following it as a blanket
+command breaks the other half of the uck. A raw-passthrough verb (`item add`, `item done`,
+`item cancel`) must NOT list its flags: parse() would eat the value token out of an argv the uck
+does not own. That leaves raw-path flags with a trap no `bool`/`value` pair can escape, measured
+against `orca bot item add --title …`:
+
+- `a.value("title")` is permanently `undefined` — so a guard on it is UNSATISFIABLE and can only
+  ever answer "no".
+- `a.has("title")` is **not** the fix. It is defined as `vals[n] !== undefined`, which is exactly
+  `value(n) !== undefined`, so on an unlisted flag it is `undefined` too. Swapping one for the
+  other is a no-op.
+- `a.bool("title")` reads `seen`, so it is `true` for every case including the broken ones.
+
+So on a raw path, test presence on the token stream with `flagHasValue(tokens, name)`, which also
+handles the two forms `parse()` cannot see at all: inline `--title=x` (upstream accepts it; a
+space-only parser would wrongly refuse a valid call) and `--title -` / `-file` (a single short dash
+IS a value upstream, while a following LONG flag is not). Do not "fix" a dead `a.value()` read by
+adding the flag to `OUR_VALUE_FLAGS` — that is the lever that silently rewrites the forwarded argv.
+
+Source-shape tests must scan code with line comments stripped: this file's comments quote the very
+patterns they document, so a raw-file scan reads a paragraph about a defect as a live defect.
+
 ## Orca CLI quirks worth knowing (all measured)
 
 - `bot item cancel` requires `--reason`; `bot item set --comment` only applies **with** `--status`
