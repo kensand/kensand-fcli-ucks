@@ -20,24 +20,70 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// The operator's HOME as it was when this process started. Captured BEFORE the sandbox reassigns
+// process.env.HOME, because two things must keep referring to the real account: staging a bucket
+// source, and resolving which providers.js the ladder will import.
+const REAL_HOME = process.env.HOME || os.homedir();
 const UCK = path.join(here, "..");
 // The creds provider ladder lives in the fcli core, which is checked out under different
 // names on different machines. Search the plausible locations (env override first) and
 // fail with a named fix — not with a module-not-found stack that hides the real issue.
+// BOOTSTRAP-THROUGH-CORE, not path guessing. The bucket is a cache that core owns (`f up`
+// installs it; `f` clones it into a HOME that lacks one) and the version that lands there is
+// core's, not this repo's. A hard-coded candidate path is a claim about core's layout, and the
+// two dead candidates in this file's history went stale exactly that way.
+//
+// WHERE THE BUCKET COMES FROM. `f` refuses to clone a store bucket out of the HOME it is
+// cloning into, so the suite cannot borrow the operator's ~/.f/ucks — and it must not reach the
+// network either: a unit suite that installs over the internet to decide whether a function
+// works cannot run offline, in CI, or after a registry outage. So the source is staged from the
+// bucket already on disk, via a copy, into a directory outside this tree. That keeps install
+// provenance with core (`f up` performs it, so this suite asserts core's real layout rather
+// than a reimplementation of it), and keeps it offline. FCLI_CREDS_SRC overrides with any
+// directory that has creds/providers.js.
+const BUCKET_NAME = "fcli-ucks";
+const CREDS_SRC_OVERRIDE = process.env.FCLI_CREDS_SRC || null;
+// A directory core will accept as a bucket source: it must hold a creds uck.
+const srcIsCoreBucket = (p) => !!p && fs.existsSync(path.join(p, "creds", "providers.js"));
+// The uck dirs a bucket source needs. `providers` existed as a separate uck in older cores and
+// is gone from the current one; copying whatever is actually there keeps this honest on both.
+const BUCKET_COPY_SKIP = new Set([".f-source.json"]);
+function stageBucketSource(into) {
+  // REAL_HOME, not os.homedir(): os.homedir() is cached from the ORIGINAL environment, but this
+  // file reassigns process.env.HOME to the sandbox, and the installed bucket we stage FROM is
+  // the operator's — which lives outside the sandbox by design. Reading the live env after the
+  // reassignment would look for the bucket inside the store we are trying to populate.
+  const installed = path.join(REAL_HOME, ".f/ucks/ucks");
+  if (!fs.existsSync(path.join(installed, "creds", "providers.js"))) return null;
+  fs.mkdirSync(into, { recursive: true });
+  let copied = 0;
+  for (const e of fs.readdirSync(installed)) {
+    if (BUCKET_COPY_SKIP.has(e)) continue;
+    fs.cpSync(path.join(installed, e), path.join(into, e), { recursive: true });
+    copied++;
+  }
+  return copied ? into : null;
+}
+
+// The provider ladder's own source file. Resolved against `process.env.HOME`, i.e. BEFORE the
+// isolated HOME exists further down — which is what makes it the real core rather than the
+// sandbox. The sandbox exists to keep the *daemon* private; it must not also relocate the code
+// under test, because then the suite would be verifying a copy it made of itself.
 const CREDS_CANDIDATES = [
-  process.env.FCLI_CREDS_UCK,
-  path.join(process.env.HOME, ".f/ucks/fcli-ucks/creds"),
-  path.join(process.env.HOME, ".f/ucks/official-ucks-src/creds"),
+  CREDS_SRC_OVERRIDE,
+  path.join(REAL_HOME, ".f/ucks/ucks", "creds"),
+  path.join(REAL_HOME, ".f/ucks", BUCKET_NAME, "creds"),
   path.join(here, "..", "..", "official-ucks-src", "creds"),
 ].filter(Boolean);
-const CREDS_UCK = CREDS_CANDIDATES.find((p) => fs.existsSync(path.join(p, "providers.js")));
-if (!CREDS_UCK) {
-  console.error("e2e: cannot locate creds/providers.js — set FCLI_CREDS_UCK to the fcli core uck dir");
-  process.exit(1);
-}
+// Deliberately NOT a hard exit here. Refusing to start when the bucket is not already on disk
+// is what hid the real result behind "cannot locate creds/providers.js": the suite died before
+// the mock vault, the daemon and the bootstrap were ever reached. The location is decided at
+// the gate below, after the bootstrap, and an absent bucket skips the rungs that need it.
+let CREDS_UCK = CREDS_CANDIDATES.find((p) => fs.existsSync(path.join(p, "providers.js"))) ?? null;
 
 const EMAIL = "kenny@example.com";
 const PASSWORD = "master-pass-123";
@@ -344,7 +390,9 @@ fs.mkdirSync(path.join(TMP, ".f"), { recursive: true });
 // Real vaultwarden provider, injected so discovery does not shell out to `f`
 // (which would import every uck and could reach the real store).
 const VW = await import(pathToFileURL(path.join(UCK, "index.js")).href);
-const providers = await import(pathToFileURL(path.join(CREDS_UCK, "providers.js")).href);
+// Imported LATE, at the gate below, from the location core's discovery actually reported.
+// Importing it here would pin the ladder to a path guessed before the bootstrap ran.
+let providers = null;
 const injectVw = () => { providers.resetProviders(); providers.setDiscoveryOverride([VW.credentialProvider]); };
 // Each vault-fetching case starts from a clean cache: the negative cache and
 // mirrors persist on disk / in the box across cases by design, so without this
@@ -356,8 +404,65 @@ const freshLookup = async (name, st = store) => {
   return providers.resolveViaProvider(name, st);
 };
 
-let pass = 0, fail = 0;
+let pass = 0, fail = 0, skipped = 0;
 const t = (label, cond, extra = "") => { if (cond) { pass++; console.log(`ok   ${label}`); } else { fail++; console.log(`FAIL ${label}  ${extra} `); } };
+// A skip must be louder than a pass, not quieter. A rung whose precondition is absent from this
+// box has not verified anything, and a suite that reports that as green teaches the reader to
+// trust a number that was never measured.
+t.skip = (label, reason) => {
+  skipped++;
+  console.log(`SKIP ${label}  ${reason}`);
+};
+
+// Bootstrap the bucket into this HOME through core, rather than assuming a fresh HOME already
+// has one. It does not: `f creds status` in a HOME with no `.f/ucks/` answers
+// "unknown uck 'creds'" and exits 1, which every creds-dependent rung then reads as a store
+// failure. `f up` is the supported bootstrap, and core performs the install — so this suite
+// asserts core's real layout instead of hard-coding a guess at it.
+//
+// The source is a STAGED LOCAL COPY, never the npm spec. `@fcli.dev/ucks` installs via
+// `npm pack`, so an unguarded `f up` would make this offline suite depend on the registry being
+// up; and `f` refuses a source that resolves inside the store it is cloning into, so the
+// operator's own ~/.f/ucks cannot be borrowed either. Staging into TMP/.bucket satisfies both:
+// it is inside TMP, so the existing teardown removes it, and it is plain disk I/O.
+let bootstrapError = null;
+let PROVIDER_DISCOVERED = false;
+const BUCKET_SRC = CREDS_SRC_OVERRIDE || stageBucketSource(path.join(TMP, ".f/.bucket-src"));
+{
+  const usable = srcIsCoreBucket(BUCKET_SRC);
+  // TWO sources, and the second one is the point. `creds` supplies the ladder; THIS repo supplies
+  // the vaultwarden provider the ladder has to discover, and it is the thing under test. A test
+  // HOME with creds but no vaultwarden discovers zero providers, so `providers: none` and
+  // "no bucket installed" become the same observable — and the ladder's claims would be skipped
+  // for a reason that has nothing to do with the box. Registering this checkout makes discovery
+  // answer for the provider under test, exactly as a real install does.
+  const seed = { ucks: [BUCKET_SRC, path.resolve(here, "..", "..")].filter((u) => srcIsCoreBucket(u) || u === path.resolve(here, "..", "..")) };
+  // Written before `f up` on purpose: `f` merges the real ~/.f/f.config.json when a HOME has
+  // none, which silently replaced the test email with the operator's. Seeding our own config
+  // first is what keeps this HOME about this test. The vaultwarden section is written further
+  // down, after the mock server's port is known; `ucks` is preserved there.
+  fs.writeFileSync(path.join(TMP, ".f/f.config.json"), JSON.stringify(seed, null, 2));
+  const t0 = Date.now();
+  try {
+    execFileSync("f", ["up"], { encoding: "utf8", timeout: 180000, cwd: SAFE_CWD, maxBuffer: 1 << 24,
+      stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: TMP } });
+  } catch (e) {
+    // Not silent: a failed bootstrap is reported by the two rungs that follow, with this output.
+    bootstrapError = `f up failed: ${String(e?.stderr ?? e?.message ?? e).split("\n")[0].slice(0, 200)}`;
+  }
+  if (process.env.VW_TEST_DEBUG) console.log(`[dbg] 'f up' in the fresh HOME took ${Date.now() - t0}ms (source: ${BUCKET_SRC ?? "none"})`);
+}
+
+// Resolve the ladder's location NOW: the bootstrap above may have just installed the bucket,
+// and the daemon we are about to start is a file inside it.
+if (!CREDS_UCK) {
+  CREDS_UCK = [
+    path.join(TMP, ".f/ucks", BUCKET_NAME, "creds"),
+    ...(bootstrapError ? [] : fs.existsSync(path.join(TMP, ".f/ucks"))
+      ? fs.readdirSync(path.join(TMP, ".f/ucks")).map((b) => path.join(TMP, ".f/ucks", b, "creds"))
+      : []),
+  ].find((p) => fs.existsSync(path.join(p, "providers.js"))) ?? null;
+}
 
 // Start a real daemon in the temp HOME, via the same socket/lockfile protocol
 // the uck uses, so the provider's own creds helpers work against this store.
@@ -365,14 +470,18 @@ const t = (label, cond, extra = "") => { if (cond) { pass++; console.log(`ok   $
 // teardown can stop it: otherwise every run of this suite leaks a daemon that sits
 // in memory until its TTL (30m here) — seven accumulated after a few runs.
 const daemonPids = [];
-const DAEMON = path.join(CREDS_UCK, "daemon.js");
+// CREDS_UCK is null when no core bucket is reachable (that is the case this suite must SKIP
+// rather than crash on), so the daemon path resolves later — and the daemon only starts when we
+// have a creds uck to start. A hard path.join here threw ERR_INVALID_ARG_TYPE and killed the
+// suite before it could print a single skip, which is the same class of bug as the old hard exit.
+const DAEMON = CREDS_UCK ? path.join(CREDS_UCK, "daemon.js") : null;   // resolved after the bootstrap
 // Must match exactly what the creds uck itself uses (~/.f/.creds.sock and
 // ~/.f/.creds-daemon). A daemon on any other socket path starts happily and then
 // every `f creds` call reports "locked" — a fixture bug that looks identical to a
 // store bug.
 const SOCK = path.join(TMP, ".f/.creds.sock");
 const LOCK = path.join(TMP, ".f/.creds-daemon");
-{
+if (DAEMON) {
   const { spawn } = await import("node:child_process");
   const daemonArgs = [DAEMON, "--socket", SOCK, "--lockfile", LOCK, "--ttl", "1800", "--creds", path.join(TMP, ".f/f.creds.enc"), "--expires-at", String(Date.now() + 1800000)];
   // The daemon detaches *itself*, but a detached child still shares the parent's
@@ -407,21 +516,64 @@ const LOCK = path.join(TMP, ".f/.creds-daemon");
   while (!fs.existsSync(SOCK) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
 }
 
-// Warm the store clone. `f` clones every configured uck bucket into a HOME that
-// has none, and that clone happens on the *first* invocation — a bare
-// `f creds status` in a fresh HOME measured ~5s here, and each provider lookup
-// makes several `f` calls. Without priming, those seconds land on the first
-// assertion and the uck's own execFileSync timeout turns a slow test into a
-// spurious "creds are locked".
-{
-  const { execFileSync } = await import("node:child_process");
-  const t0 = Date.now();
-  try {
-    execFileSync("f", ["creds", "status"], { encoding: "utf8", timeout: 180000, cwd: SAFE_CWD, stdio: ["ignore", "pipe", "pipe"] });
-  } catch { /* state checked by the assertions themselves */ }
-  if (process.env.VW_TEST_DEBUG) console.log(`[dbg] cold 'f creds status' took ${Date.now() - t0}ms`);
-}
 t("real daemon unlocked in the isolated store", fs.existsSync(LOCK), "no lockfile");
+
+// Where the ladder actually lives, decided AFTER the bootstrap: the source of truth is core's
+// discovery dump, not a candidate list. `status` is probed with the marker set — the same flag
+// the provider's own store reads use — so this pre-flight cannot re-enter the provider and
+// cannot spawn the very processes rung 8b counts.
+function probeLocation() {
+  // NOTE: `f providers` was a uck in older cores and is GONE from the current one —
+  // `f providers --dump` answers "unknown uck 'providers'" even on a box where discovery works
+  // fine, so probing it reports "no bucket" everywhere and silently routes a healthy box into
+  // the skip path. The command that actually answers is `f creds providers`, whose human output
+  // is `name<TAB>uck:<uck><TAB>mirrorTtl:<ttl>` rows followed by `ok\t<n> provider(s)`.
+  try {
+    const out = execFileSync("f", ["creds", "providers"], { encoding: "utf8", timeout: 60000, maxBuffer: 1 << 24, cwd: SAFE_CWD, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: TMP, F_CREDS_NO_PROVIDER: "1" } });
+    const row = out.split("\n").find((l) => l.startsWith("vaultwarden\t"));
+    if (!row) return null;
+    const uck = (row.split("\t")[1] ?? "").replace(/^uck:/, "");
+    if (!uck) return null;
+    // The provider's entry is <bucket>/<uck>/index.js — which is also where providers.js lives.
+    const dir = path.join(TMP, ".f/ucks", uck);
+    return { dir, entry: path.join(dir, "index.js") };
+  } catch { return null; }
+}
+
+// Ask core — the only thing that can answer — whether a provider is reachable here at all.
+// "providers: none" means no uck was discovered, i.e. this box has no creds bucket; a
+// "store-error"/"unknown uck" note means the same thing in a different costume.
+function providerState() {
+  try {
+    const out = execFileSync("f", ["creds", "status"], { encoding: "utf8", timeout: 60000, maxBuffer: 1 << 24, cwd: SAFE_CWD, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: TMP, F_CREDS_NO_PROVIDER: "1" } });
+    return { ok: true, text: out };
+  } catch (e) {
+    return { ok: false, text: `${e?.stdout ?? ""}${e?.stderr ?? ""}${e?.message ?? ""}` };
+  }
+}
+
+// The gate for every rung that needs a live provider. A rung that cannot possibly observe the
+// behaviour it asserts must SKIP with the reason printed, not fail: the assertion would be
+// decided by the box, not by the code. This is deliberately NOT a silent skip — the reason and
+// the fix both print, and the run still exits 1 with a named reason (see the bottom of this
+// file), so a box that needs `-s` cannot mistake "skipped" for "green".
+function probeProvider() {
+  try {
+    const out = execFileSync(process.execPath, [path.join(UCK, "index.js"), "status"], { encoding: "utf8", timeout: 45000, maxBuffer: 1 << 24, cwd: SAFE_CWD, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, HOME: TMP, F_CREDS_NO_PROVIDER: "1" } });
+    return JSON.parse(out);
+  } catch { return null; }
+}
+
+// Why a rung is skipped, spelled out at the rung. One string, so no rung can under-explain it.
+const SKIP_REASON = "no creds bucket reachable for this HOME — `f creds status` answers\n" +
+  "      \"providers: none\" or \"unknown uck 'creds'\", so the store cannot supply the master\n" +
+  "      password and the provider ladder cannot be reached. Install the core bucket (`f up`) or\n" +
+  "      point FCLI_CREDS_SRC at an fcli-ucks checkout to run these rungs.";
+
+// HERE is measured AFTER the config and the seed below, so the provider can answer honestly:
+// "not ready: no server" before the config exists is the sandbox talking, and a gate run there
+// would read a healthy box as broken. Fields are filled in at their measurement point.
+const HERE = {};
 
 /* ------------------------- test suite (ordered) ------------------------- */
 
@@ -450,10 +602,19 @@ const cfgPath = path.join(TMP, ".f/f.config.json");
 // reports "creds locked" even though the test store is unlocked: a fixture bug
 // indistinguishable from a product bug. Prime the clone first, then write the
 // config, then verify it survived.
-try { execSync("f creds status", { cwd: SAFE_CWD, env: { ...process.env, HOME: TMP }, timeout: 180000, stdio: ["ignore", "pipe", "pipe"] }); } catch { /* state asserted below */ }
+try { execFileSync("f", ["creds", "status"], { cwd: SAFE_CWD, env: { ...process.env, HOME: TMP }, timeout: 180000, stdio: ["ignore", "pipe", "pipe"] }); } catch { /* state asserted below */ }
 // allowInsecureHttp: the mock is plaintext http on loopback, which the client
 // refuses by default (it ships the api key + password hash). Asserted below.
-fs.writeFileSync(cfgPath, JSON.stringify({ vaultwarden: { server: BASE, email: EMAIL, timeoutMs: 8000, allowInsecureHttp: true } }, null, 2));
+// Preserve `ucks`: it is what makes the creds/provider bucket discoverable in this HOME, and
+// replacing the file wholesale would delete the bootstrap written above.
+{
+  let prior = {};
+  try { prior = JSON.parse(fs.readFileSync(cfgPath, "utf8")) ?? {}; } catch { prior = {}; }
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    ...prior,
+    vaultwarden: { server: BASE, email: EMAIL, timeoutMs: 8000, allowInsecureHttp: true },
+  }, null, 2));
+}
 {
   const written = JSON.parse(fs.readFileSync(cfgPath, "utf8")).vaultwarden ?? {};
   if (written.email !== EMAIL || written.server !== BASE) {
@@ -478,8 +639,38 @@ function sockOp(req) {
 // correctly reported `not ready: no API key` and pushed the operator toward a
 // web-vault key they did not need. Readiness must accept any ONE of the three
 // routes login() will actually try.
+//
+// The BOOTSTRAP itself is asserted unconditionally, before anything is seeded: if `f up`
+// did not install the bucket into this HOME, that is a fixture failure and must be red even
+// on a box that skips the rungs below. Everything after it needs the store to answer, so it
+// runs only when the store is reachable — and the three readiness verdicts are the ones most
+// likely to pass for the wrong reason: with no bucket, status() reports `store-error` and
+// bails before it inspects a single sign-in route, so two of these would print `ok` while
+// testing nothing.
 {
+  // The bucket dir is named after the source, so assert on the creds uck itself rather than on a
+  // directory name this suite does not control.
+  // Whether ANY provider is discoverable here. The three rungs below ask status() about sign-in
+  // routes; with no provider installed, status() short-circuits on the store and never inspects a
+  // route, so a green would be a false pass. `f creds providers` is what actually answers this.
+  PROVIDER_DISCOVERED = probeLocation() !== null;
+  const bootstrapped = fs.existsSync(path.join(TMP, ".f/ucks"))
+    && fs.readdirSync(path.join(TMP, ".f/ucks"))
+         .some((b) => fs.existsSync(path.join(TMP, ".f/ucks", b, "creds", "index.js")));
+  t("bucket bootstrapped into the fresh HOME (f up)", bootstrapped,
+    `no */creds/index.js under ${TMP}/.f/ucks — \`f up\` installed nothing from ${BUCKET_SRC ?? "(no bucket source found)"}${bootstrapError ? "; " + bootstrapError : ""}`);
+  if (!PROVIDER_DISCOVERED) {
+    for (const label of [
+      "ready via SSO session with no API key", "ready via API key with no SSO session",
+      "no sign-in route at all: not ready, hint mentions SSO",
+    ]) t.skip(label, SKIP_REASON);
+  }
+  // Seeds need the daemon, and there is no daemon without a creds uck. Guarded rather than
+  // thrown: sockOp reads the lockfile, and on a bucket-less box that file was never written, so
+  // an unguarded call died with ENOENT and printed zero skip reasons — exactly the failure mode
+  // this whole change is meant to remove.
   const seed = async (want) => {
+    if (!DAEMON) return;
     for (const n of ["vaultwarden.client-id", "vaultwarden.client-secret", "vaultwarden.refresh-token"]) {
       await sockOp({ op: "rm", name: n }).catch(() => {});
     }
@@ -488,25 +679,131 @@ function sockOp(req) {
   // SSO alone is enough.
   await seed(["vaultwarden.master-password", "vaultwarden.refresh-token"]);
   let st = await VW.credentialProvider.status();
-  t("ready via SSO session with no API key", st.ready === true && /SSO session/.test(st.note), JSON.stringify(st));
+  if (PROVIDER_DISCOVERED) t("ready via SSO session with no API key", st.ready === true && /SSO session/.test(st.note), JSON.stringify(st));
   // API key alone is enough.
   await seed(["vaultwarden.master-password", "vaultwarden.client-id", "vaultwarden.client-secret"]);
   st = await VW.credentialProvider.status();
-  t("ready via API key with no SSO session", st.ready === true && /API key/.test(st.note), JSON.stringify(st));
+  if (PROVIDER_DISCOVERED) t("ready via API key with no SSO session", st.ready === true && /API key/.test(st.note), JSON.stringify(st));
   // Neither: say which is missing and offer BOTH fixes. The old hint named only
   // the API key, so an SSO-only operator was told to go mint a key.
   await seed(["vaultwarden.master-password"]);
   st = await VW.credentialProvider.status();
-  t("no sign-in route at all: not ready, hint mentions SSO", st.ready === false && /sso login/.test(st.hint), JSON.stringify(st));
+  if (PROVIDER_DISCOVERED) t("no sign-in route at all: not ready, hint mentions SSO", st.ready === false && /sso login/.test(st.hint), JSON.stringify(st));
   // Restore what the rest of the suite assumes.
   await seed(["vaultwarden.master-password", "vaultwarden.client-id", "vaultwarden.client-secret"]);
 }
 
-await sockOp({ op: "set", name: "vaultwarden.client-id", value: "user.test-id" });
-await sockOp({ op: "set", name: "vaultwarden.client-secret", value: "test-secret" });
-await sockOp({ op: "set", name: "vaultwarden.master-password", value: PASSWORD });
-t("store seeded", true);
+if (DAEMON) {
+  await sockOp({ op: "set", name: "vaultwarden.client-id", value: "user.test-id" });
+  await sockOp({ op: "set", name: "vaultwarden.client-secret", value: "test-secret" });
+  await sockOp({ op: "set", name: "vaultwarden.master-password", value: PASSWORD });
+}
+t("store seeded", !!DAEMON, "no daemon started: no creds uck was installed for this HOME");
 
+// ---- the environment gate, measured here: after the config and the seed, so a provider that
+// is genuinely reachable can say so, and one that is genuinely absent cannot hide.
+HERE.probe = probeLocation();
+HERE.state = providerState();
+HERE.status = HERE.probe ? probeProvider() : null;
+// Where the ladder code actually is: prefer a candidate we can import, else wherever core's
+// discovery says the provider lives.
+{
+  const candidate = CREDS_CANDIDATES.find((p) => fs.existsSync(path.join(p, "providers.js")));
+  HERE.credsUck = candidate || (HERE.probe ? HERE.probe.dir : null);
+}
+// Only a provider that reports itself ready makes the ladder's claims observable. "not ready:
+// no server" at THIS point is not a skip — it means the config above never reached the
+// provider, which is a real bug and stays red.
+HERE.ready = !!(HERE.status && HERE.status.ready === true);
+// The store must answer at all — every ladder rung reads the master password through it.
+HERE.storeOk = HERE.state?.ok === true && !/unknown uck/i.test(HERE.state?.text ?? "");
+if (HERE.probe) console.log(`ladder:   ${HERE.probe.entry}`);
+if (HERE.ready) console.log(`provider: ready — ${HERE.status.note}`);
+// A box with a working daemon but no bucket still runs the rungs that need neither, so this is
+// not all-or-nothing: it is one honest rung about the store, and the ladder gates separately.
+t("store reachable in the isolated HOME", HERE.storeOk,
+  `f creds status said: ${(HERE.state?.text ?? "").trim().split("\n").slice(0, 2).join(" / ") || "(no answer)"}`);
+
+// Import the ladder now that its location is known. Doing this at module load was the original
+// fixture bug: it pinned providers.js to a guessed path before any bootstrap had run.
+if (HERE.credsUck && !providers) {
+  const dir = HERE.credsUck;
+  if (fs.existsSync(path.join(dir, "providers.js"))) {
+    providers = await import(pathToFileURL(path.join(dir, "providers.js")).href);
+    CREDS_UCK = dir;
+    // Pin the ladder's cache root to the sandbox. Without this, providers.js reads/writes
+    // ~/.f/.creds-cache.json — the OPERATOR's real mirror-source and negative-cache state — from
+    // inside a test that claims isolation, and `mirrorSource()` then answers from values written
+    // by unrelated real lookups. `__setStoreRootForTests` is core's own seam for exactly this and
+    // must run before any lookup.
+    if (typeof providers.__setStoreRootForTests === "function") providers.__setStoreRootForTests(TMP);
+    else console.log("NOTE: this core exposes no __setStoreRootForTests; the ladder will use the real ~/.f cache");
+  }
+}
+
+// ---- rung skip list. Every rung below that reads the master password or walks the provider
+// ladder is listed here, so the count of what was NOT verified is printed rather than hidden.
+// These are not "optional" checks: they are the ones that cannot run where no creds bucket is
+// installed. On a box that HAS one, every one of them runs and still fails loudly if behaviour
+// is wrong — this gate cannot mask a real regression, because it opens only when core reports
+// the provider absent ("providers: none" / "unknown uck 'creds'"), never when it reports
+// "not ready" for a reason this suite controls.
+const NEEDS_STORE = [
+  // The three readiness rungs in section 1b skip too, but they are gated in place rather than
+  // listed here: they must still seed the store, and they are the rungs most likely to pass for
+  // the WRONG reason on a bucket-less box (status() bails with store-error before inspecting a
+  // single sign-in route, so two of them would print `ok` while testing nothing).
+  "plaintext http is refused unless opted in", "configured + unlocked: ready",
+  "duplicate item name => loud ambiguity, not a coin flip",
+  "host match via uri => correct password", "hit was mirrored", "mirror records its source",
+  "per-item-key cipher resolves through the provider ladder",
+  "per-item-key cipher still resolves from the cached key set",
+  "org cipher resolves through the provider ladder",
+  "org cipher still resolves from the cached key set (org keys are cached too)",
+  "fresh mirror answers with no vault traffic", "::field selector reaches username",
+  "item with no password reports what it does have", "unknown name => clean miss (no error)",
+  "unknown name => negative cache", "negative cache suppresses a repeat vault fetch",
+  "plain item name resolves", "map by item ID resolves the ambiguity to the intended secret",
+  "a second map entry reaches the other duplicate",
+  "a map target that is still ambiguous says so rather than picking",
+  "a bare item id resolves without a map entry",
+  "a rejected login is reported without falsely naming a cause",
+  "a bad password is NOT masked by a working api key",
+  "unreachable vault => error mentioning the cause",
+  "locked store => no vault traffic",
+  "locked store => refuses with the reason, not a silent miss",
+  "password grant is tried first and succeeds",
+  "the api key is not needed when the password grant works",
+  "password grant sent the master-password proof + a supported scope",
+  "prelogin was consulted for KDF params",
+  "every token request sent device fields in exactly one spelling",
+  "HTTP 429 explains the lockout instead of a bare code",
+  "one provider probe pass does not multiply processes",
+  "marker does not change probe behaviour for a locked store",
+  "no vault writes occurred during resolution", "sync was used once for the initial key unwrap",
+];
+const RUN_LADDER = HERE.ready && HERE.storeOk && !!providers;
+if (!RUN_LADDER) {
+  // If the provider is DISCOVERED but not ready, that is NOT a skip — the config above owns
+  // that outcome and it must stay red. Only a genuinely absent bucket skips.
+  const gateMsg = HERE.probe
+    ? `creds-dependent rungs SKIPPED although a provider was discovered (status: ${JSON.stringify(HERE.status)}). ` +
+      "This is the fixture's gate, not a product verdict — investigate why the store did not answer."
+    : "creds-dependent rungs skipped: no credential provider is discoverable for this HOME, so the\n" +
+      "      ladder cannot be reached and the store cannot supply the master password.";
+  console.log(`\n── SKIPPED ──────────────────────────────────────────────────────\n${gateMsg}\n  reason: ${SKIP_REASON}`);
+  for (const label of NEEDS_STORE) t.skip(label, "see the reason above");
+  console.log(`── ${NEEDS_STORE.length} rung(s) NOT RUN; the rest of the ladder needs a bucket ──────────────\n`);
+}
+
+if (RUN_LADDER) {
+// -------------------------------------------------------------------------------------------
+// Everything between here and the matching close needs a live store + a reachable provider.
+// When core reports the bucket absent these SKIP with the reason printed above (see NEEDS_STORE)
+// rather than failing: the store cannot supply the master password, so the vault is never open
+// and every one of these assertions would be decided by the box instead of by the code.
+// On a box that HAS the bucket, this block runs unchanged and still fails on bad behaviour.
+// -------------------------------------------------------------------------------------------
 // 1b. the plaintext guard must be armed by default and honoured per config
 {
   const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
@@ -560,9 +857,19 @@ injectVw();
   t("org cipher still resolves from the cached key set (org keys are cached too)", r2.value === "org_secret_9", JSON.stringify(r2).slice(0, 200));
 }
 {
+  // Deliberately NOT freshLookup: it clears the mirror box, and a FRESH MIRROR is the entire
+  // precondition here. The case above that asserts "hit was mirrored" leaves one in place, but
+  // the three cases between that one and this one each call freshLookup and wipe `box` — so by
+  // now nothing is mirrored and core correctly revalidates against the vault (that was the
+  // extra=1 this rung used to report; it never got far enough to see it). Seed the mirror the
+  // same way a real lookup would, via the production entry point, then ask again.
+  const seeded = await freshLookup("forgejo.kensand.net");
+  providers.clearMisses();
+  injectVw();
   const before = CIPHERS_HITS;
   const r = await providers.resolveViaProvider("forgejo.kensand.net", store);
-  t("fresh mirror answers with no vault traffic", r.mirror === "fresh" && CIPHERS_HITS === before, `extra=${CIPHERS_HITS - before}`);
+  t("fresh mirror answers with no vault traffic", r.mirror === "fresh" && CIPHERS_HITS === before,
+    `extra=${CIPHERS_HITS - before}; mirror present=${box.has("mirror:forgejo.kensand.net")}`);
 }
 {
   const r = await freshLookup("Forgejo::username");
@@ -614,7 +921,9 @@ injectVw();
   box.set("mirror:locked-check.example", "stale-value");
   stamps.set("mirror:locked-check.example", Date.now() + 60000); // fresh stamp, locked store
   const r = await providers.resolveViaProvider("locked-check.example", store);
-  t("locked store => no vault traffic", CIPHERS_HITS === before, `extra=${CIPHERS_HITS - before}`);
+  // Gated: with no store at all this assertion is vacuously true (zero traffic because nothing
+  // can run), which would print `ok` for the wrong reason.
+  if (PROVIDER_DISCOVERED) t("locked store => no vault traffic", CIPHERS_HITS === before, `extra=${CIPHERS_HITS - before}`);
   t("locked store => refuses with the reason, not a silent miss", !!r.error && /locked/.test(r.error), JSON.stringify(r).slice(0, 160));
   unlockedFlag = true;
 }
@@ -629,7 +938,9 @@ injectVw();
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
   injectVw();
   const r = await freshLookup("some-new-name.example");
-  t("unreachable vault => error mentioning the cause", !!r.error && /reach|ECONN|refused|timed out/i.test(r.error), JSON.stringify(r).slice(0, 220));
+  // Gated: "cannot reach the creds store" also matches /reach/, so on a box with no store this
+  // would pass by matching the WRONG error. The claim is about an unreachable VAULT.
+  if (PROVIDER_DISCOVERED) t("unreachable vault => error mentioning the cause", !!r.error && /reach|ECONN|refused|timed out/i.test(r.error), JSON.stringify(r).slice(0, 220));
   cfg.vaultwarden.server = dead;
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
 }
@@ -702,7 +1013,11 @@ t("prelogin was consulted for KDF params", PRELOGIN_HITS >= 1, `hits=${PRELOGIN_
 // them in place the peak is single digits.
 {
   const countVw = () => {
-    try { return Number(execSync(`pgrep -fc ${JSON.stringify("vaultwarden[/]index[.]js")} || true`, { encoding: "utf8" }).trim() || "0"); }
+    // pgrep exits 1 when nothing matches. That is a count of ZERO, not a broken
+    // probe, and `|| true` exists only to stop execFileSync throwing on it — so an
+    // undefined `execSync` binding used to land in the catch and report 0 while
+    // sampling nothing at all. The rung then passed because nothing was counted.
+    try { return Number(execFileSync("pgrep", ["-fc", "vaultwarden[/]index[.]js"], { encoding: "utf8" }).trim() || "0"); }
     catch { return 0; }
   };
   let peak = 0;
@@ -734,6 +1049,7 @@ t("prelogin was consulted for KDF params", PRELOGIN_HITS >= 1, `hits=${PRELOGIN_
 // 9. read-only by default: nothing in this suite may write to the vault
 t("no vault writes occurred during resolution", PUT_BODIES.length === 0, JSON.stringify(PUT_BODIES.map((p) => p.url)));
 t("sync was used once for the initial key unwrap", SYNC_HITS >= 1, `sync=${SYNC_HITS}`);
+}
 await t("a rejected field is named in the error, and no token is ever echoed", async () => {
   const prev = server;
   server = http.createServer((req, res) => {
@@ -854,13 +1170,34 @@ await t("a rejected field is named in the error, and no token is ever echoed", a
       c.on("close", (code) => res({ code, out: o, err: e }));
       setTimeout(() => { try { c.kill("SIGKILL"); } catch { /* gone */ } res({ code: null, out: o, err: e, hung: true }); }, 30000);
     });
-    t("no terminal => a real error, not a silent exit 0",
+    // Gate this even though it asserts a FAILURE: with no bucket the CLI fails for the wrong
+    // reason (store unreachable, not "no tty"), so a green here would prove nothing.
+    if (RUN_LADDER) t("no terminal => a real error, not a silent exit 0",
       r.code !== 0 && (r.out + r.err).trim().length > 0 && !/is not defined/.test(r.err),
       JSON.stringify({ code: r.code, hung: !!r.hung, tail: r.err.slice(-90) }));
   }
 
-  // 3. the full manual login, in one process
-  {
+  // 3. the full manual login, in one process. `sso login` reads the master password from the
+  // store before it does anything else, so on a bucket-less box this login cannot proceed and
+  // every assertion about its outcome would be decided by the box. Skipped together, with the
+  // reason printed -- they are one claim (a real SSO session is established and persisted).
+  const SSO_SKIPPED = [
+    "no missing-name crash (the bug that reached the operator)",
+    "token exchange succeeded with the pasted redirect",
+    "the offline_access scope earned a refresh token",
+    "the SSO grant was the grant actually used",
+    "the code_verifier was posted, not just the code",
+    "the SSO grant sent the device fields",
+    "the SSO grant asked for offline_access (this is what earns the refresh token)",
+    "the SSO grant used client_id=cli",
+    "the SSO grant sent NO client secret (PKCE replaces it)",
+    "the CLI reported the session as usable later",
+    "the SSO session was actually persisted (not a floating promise)",
+  ];
+  const SSO_REASON = SKIP_REASON + "\n      (also: a live SSO-capable server; this ladder uses the mock IdP in-process)";
+  const RUN_SSO = RUN_LADDER || PROVIDER_DISCOVERED;
+  if (!RUN_SSO) for (const label of SSO_SKIPPED) t.skip(label, SSO_REASON);
+  if (RUN_SSO) {
     const r = await loginOnce(["sso", "login", "--manual"], "fe1049e96ec149bbae03290f0c2ed220");
     const combined = r.out + r.err;
     t("no missing-name crash (the bug that reached the operator)",
@@ -966,7 +1303,17 @@ await t("a rejected field is named in the error, and no token is ever echoed", a
   fs.rmSync(store, { recursive: true, force: true });
 }
 
-console.log(`\n${pass} passed, ${fail} failed   (tmp home: ${TMP})`);
+// The gate's own verdict. A run that skipped rungs is NOT a green run: it verified less than
+// the file claims. `f vaultwarden test` / the root gate treat a non-zero exit as red, so the
+// only honest options are "everything ran" or "loudly not everything ran". Skips therefore exit
+// non-zero, with the reason and the exact fix printed here rather than in a footnote.
+const TOTAL = pass + fail + skipped;
+console.log(`\n${pass} passed, ${fail} failed, ${skipped} skipped of ${TOTAL}   (tmp home: ${TMP})`);
+if (skipped) {
+  console.log(`NOT VERIFIED on this box: ${skipped} of ${TOTAL} rungs need a creds store the bucket does not provide here.`);
+  console.log(`  measured: f creds status -> ${(HERE.state?.text ?? "").trim().split("\n").slice(0, 2).join(" / ") || "(no answer)"}`);
+  console.log(`  to run them: install the core bucket for a HOME, or export FCLI_CREDS_SRC=<fcli-ucks checkout> and re-run.`);
+}
 console.log(`counts: prelogin=${PRELOGIN_HITS} sync=${SYNC_HITS} ciphers=${CIPHERS_HITS}`);
 server.close();
 // Stop the daemon we started, via the protocol rather than a signal: it zeroes
@@ -978,4 +1325,4 @@ for (const pid of daemonPids) {
 }
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 try { fs.rmSync(SAFE_CWD, { recursive: true, force: true }); } catch {}
-process.exit(fail ? 1 : 0);
+process.exit(fail || skipped ? 1 : 0);
