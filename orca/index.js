@@ -177,7 +177,18 @@ function needResult(r, what) {
 // "nothing" when there is something is the worst possible failure for a
 // discovery command, so: `has(x)` means "x was given a value", never "some flag
 // was present".
-const OUR_VALUE_FLAGS = new Set(["bot", "status", "limit", "cursor", "after", "since", "offer", "workspace"]);
+// A flag is a member here ONLY because a reshaped verb in this file calls
+// `a.value(name)` — a flag this uck does not consume must stay out so its value
+// is forwarded verbatim instead of being eaten as ours. Measured against the
+// `a.value(...)` call sites: `reason` was advertised by the usage line
+// (`cancel <n> --reason <t>`) and guarded on at `item cancel`, but absent here,
+// so `a.value("reason")` was always undefined and the guard refused EVERY
+// `item cancel` — including the correctly-supplied one — before raw passthrough
+// could reach the CLI. The member `cursor` is the opposite error: nothing reads
+// it, so it consumed a value token the caller had not offered to us. Kept in
+// sync by orca/test/value-flags.test.mjs, which derives the set from this file's
+// own call sites and checks every advertised `--flag <value>` in USAGE against it.
+const OUR_VALUE_FLAGS = new Set(["bot", "status", "limit", "after", "since", "offer", "workspace", "reason"]);
 function parse(tokens) {
   const vals = {};
   const seen = new Set();
