@@ -85,3 +85,43 @@ Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pi
   no human. It never prompts: a store with no permanent unlock reports `locked`.
 - `--url <base>` overrides the git-origin base (e.g. for a repo not on the instance you're standing in).
 - `--wait [sec]` blocks until a cred appears (default 300s) — useful in jobs that start before a human unlocks creds.
+
+## Never drop a caller's body (the class rule)
+
+A request-body wrapper that "understands" payloads is a wrapper that drops them.
+Two failures measured 2026-12-06 on forgejo.kensand.net had the same shape — the
+command answered something that READS as success while the caller's payload never
+went out:
+
+- `call repoCreatePullReviewRequests … body:{reviewers:["paw"]}` answered **201
+  with `[]` and attached nobody**. The PR sat unreviewed and paw's absence was
+  diagnosed as capacity for an hour, because a 201-that-attached-nobody is
+  indistinguishable from "paw is slow".
+- `POST …/pulls/<n>/merge` answered **`API error [Do]: Required`** — which is that
+  endpoint's real answer to an *empty* body. The `{"Do":"merge"}` in the caller's
+  hand never went out. A dropped required body looks exactly like a gate refusal.
+
+The rule this uck must keep: **the caller's body is data. Pass it through key for
+key, case for case, array for array, nesting for nesting.** The only permitted
+transformations are (1) filling `{slot}` templates in a path from the path params in the endpoint usage string,
+and (2) parsing a `body` that arrived as a JSON *string*, because a quoted
+`'{...}'` from a shell is the caller's intent to send the object. Explicitly
+forbidden: case-folded key matching, rebuilding a body from loose keys, and
+unwrapping a one-key `{body: X}` to `X` — that last one breaks the comment shape,
+which legitimately *is* `{"body":"..."}`, so it came back as `[Body]: Required`
+again with a new name. A request the caller gave no body to carries no body: never
+dress a payload-less POST in `{}` to look complete. If a body cannot be
+serialised, fail loudly; an empty request presented as a completed call is the lie
+this rule exists to stop.
+
+Where it can still bite here: the `call <name> key=value` path parses each `k=v`
+with `JSON.parse` only when the value looks like JSON, and **silently ignores a
+token with no `=`**. It also maps flat keys onto path/query params, so a body key
+must arrive inside `body:{…}` and never be inferred from a loose argument. That
+parser is the closest thing left to the defective wrapper.
+
+History: fcli core briefly carried a `src/ucks/fj-http.ts` implementing this rule
+and asserting the outgoing JSON in 12 cases. It was deleted in fcli@5309a86 —
+nothing imported it, no build ever emitted it, and its tests passed anyway because
+a vitest alias let them import the module directly. The rule is this section and
+this uck's own tests, not a module core cannot change.
