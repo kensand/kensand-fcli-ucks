@@ -1,0 +1,14 @@
+{
+  "name": "kensand-fcli-ucks-web-access",
+  "type": "module",
+  "description": "f web-access: web search, page/PDF/GitHub fetch and claim checking via the pi-web-access MCP server",
+  "main": "index.js",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "pi-web-access": "^0.48.0"
+  },
+  "keywords": [
+    "fcli-uck"
+  ],
+  "license": "MIT"
+}
