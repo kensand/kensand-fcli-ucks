@@ -15,6 +15,7 @@
 // reader trusts.
 
 import { spawnSync } from "node:child_process";
+import { childTestEnv } from "../../test/child-env.mjs";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +34,9 @@ let failed = 0;
 const ran = [];
 for (const s of suites) {
   const file = path.join(here, s.file);
-  const r = spawnSync(process.execPath, ["--test", file], { stdio: "inherit" });
+  // childTestEnv: see test/child-env.mjs — a nested runner that inherits the
+  // harness's NODE_TEST_CONTEXT reports to a socket instead of this stdout.
+  const r = spawnSync(process.execPath, ["--test", file], { stdio: "inherit", env: childTestEnv() });
   const ok = r.status === 0;
   if (!ok) failed++;
   ran.push(`${s.file}: ${ok ? "ok" : `FAILED (exit ${r.status})`}`);

@@ -20,6 +20,7 @@
 // one. The convention (web-access/test/run-all.mjs, fake.test.mjs "a missing
 // dependency says how to install it") is to name the remedy and stop.
 import { spawnSync } from "node:child_process";
+import { childTestEnv } from "../../test/child-env.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,6 +79,9 @@ for (const f of suites) {
   const r = spawnSync(process.execPath, ["--test-reporter=tap", "--test", path.join(here, f)], {
     stdio: ["ignore", "pipe", "pipe"],
     timeout: 120000,
+    // See test/child-env.mjs: without this the "# tests" count below never
+    // reaches stdout and every suite is reported as failed while having passed.
+    env: childTestEnv(),
   });
   const o = (r.stdout?.toString() ?? "") + (r.stderr?.toString() ?? "");
   process.stdout.write(o);

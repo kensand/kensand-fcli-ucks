@@ -279,6 +279,55 @@ The master password never leaves the store during the run, so broken key derivat
 fails the suite instead of being papered over. All suites are offline and touch nothing
 real.
 
+`e2e.test.mjs` has one dependency this repo cannot install: the **fcli core** `creds`
+uck *installed in the store* `f` uses, plus the `f` CLI. Two different things it is not —
+the core source existing on disk, and the binary being on `PATH` — and both were measured
+and found blind: a machine had each of them and still failed 40 assertions with
+`unknown uck 'creds'`, because the bucket is absent from the throwaway `HOME` the suite
+builds. So the suite does not guess, and it does not refuse to start either: it
+**bootstraps** the bucket through core (`f up`, from a staged copy of the bucket already on
+disk, so nothing reaches the network) and then decides per rung.
+
+When the bucket cannot be reached the creds-dependent rungs **skip at the rung**, each
+naming the reason, and the run ends with its own tally:
+
+```
+11 passed, 4 failed, 50 skipped of 65
+NOT VERIFIED on this box: 50 of 65 rungs need a creds store the bucket does not provide here.
+  measured: f creds status -> f: unknown uck 'creds'. ...
+  to run them: install the core bucket for a HOME, or export FCLI_CREDS_SRC=<fcli-ucks checkout> and re-run.
+```
+
+and exits non-zero, because a run that verified 15 of 65 rungs is not a green run. What
+this replaces is the old one-line `cannot locate creds/providers.js` + exit 1 that killed
+the whole file before the mock vault, the daemon and the bootstrap were ever reached — that
+message hid the reason under `node --test`'s own `'test failed'` line, which is the shape
+issue #17 was filed about. Crypto, write and probe-inprocess run and pass with no bucket
+anywhere, so a whole-suite "TESTED NOTHING" banner would be a lie: 46 + 12 + 12 assertions
+ran here.
+
+`FCLI_CREDS_SRC` is the one operator lever over this. It points the suite at any directory
+holding `creds/providers.js`, and it is the only input that changes what the root runner's
+capability probes observe — so `test/run-all.mjs` unsets it in probes and prints a NOTE when
+it is set, rather than letting a box with the variable quietly disagree with CI.
+
+Why there is no availability probe in the SUITE, and no env marker: three were built and all
+three measured wrong. `f` clones buckets into an empty `HOME` but not into a real one, so the
+end-to-end probe reported "creds uck missing" on the one machine that genuinely has it and
+skipped 64 assertions that pass there — a guard that hides real coverage is worse than the
+failure it replaced. Only 18 of the 40 failures a missing bucket causes mention
+`unknown uck 'creds'`; the other 22 are exactly what a real bug looks like, so the suite
+cannot tell "unconfigured" from "broken" after the fixture has started. Naming the uck
+(`node test/run-all.mjs vaultwarden`) runs it for real and reports the honest result.
+
+The ROOT runner does probe (see ../../test/README.md), and it probes a different thing: not
+"is the bucket installed here" but "could any clean install make this suite runnable". Measured
+three HOME shapes against this file — an empty dir and a HOME whose `~/.f/ucks` is emptied both
+give `11 passed, 4 failed, 50 skipped of 65` and exit 1, which is CI's answer; an untouched
+`$HOME` gives 66/0/0 and exit 0, which is this box's answer and not a portable one. Both
+probed-and-faithful states agree, so vaultwarden is reported UNRUNNABLE with the suite's own
+`unknown uck 'creds'` phrase, and runs in full when named explicitly or when CI gains a bucket.
+
 Coverage gaps, stated: real TLS, org/collection ciphers, attachments, 2FA flows, and
 your actual KDF. `f vaultwarden test` covers those against the live server.
 

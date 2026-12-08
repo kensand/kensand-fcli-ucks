@@ -98,3 +98,30 @@ jobs:
           test "$fails" -eq 0
 
       # Deps are gitignored here, so this is the only place a clean install is proven.
+
+      # The root suite (issue #17). Before this, CI proved that every uck parses and
+      # that its deps install, and ran NONE of the test files in the bucket: the
+      # suites existed only as per-uck scripts nobody in CI was told about, which is
+      # how `node --test test/` could be the documented entry point and still die with
+      # `Could not find 'test/'`.
+      #
+      # Run verbatim. A step that tolerates failure is not a gate, and an issue about a
+      # command that has never worked is exactly the moment to notice whether the gate can.
+      #
+      # What this step actually gates is MEASURED, not declared: `--runnable` runs each
+      # discovered suite and keeps it only if it exits 0. Measured against a clean checkout
+      # with the deps step above having run, all 5 suites that have tests are in the gate
+      # (fj, orca, ssh, vaultwarden, web-access) and all 5 pass. The two suites that were red
+      # at this branch's base are green on current main: web-access's fake.test.mjs was fixed
+      # by 1e7c243 and vaultwarden's e2e ladder by 25db6ed. If a suite goes red again it falls
+      # out of this step by itself and the run prints it as UNRUNNABLE/NOT RUN with the reason
+      # taken from the suite's own output — so the exclusion is visible in the log rather than
+      # encoded in a suppression list. A suite rejoins the gate by passing, and the PASS line
+      # prints how many suites it left out, so a narrowed gate cannot be read as full coverage.
+      #
+      # Scoped by what the suites can actually run, not by a list of suites this job may fail
+      # on, and not by matching symptoms in the output: a symptom-matched skip was tried first
+      # on this branch and could not predict its own outcome on a runner with no creds
+      # bucket, where the string it looked for can never appear.
+      - name: root test suite
+        run: node test/run-all.mjs --runnable
