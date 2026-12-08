@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
 import { register } from "../index.js";
@@ -369,6 +369,58 @@ test("a missing dependency says how to install it, and never silently borrows on
     assert.equal(r.status, 1, `expected refusal, got exit ${r.status}; out: ${r.out.slice(0, 200)}`);
     assert.match(r.err, /pi-web-access is not installed/);
     assert.match(r.err, /npm install --prefix/);
+    assert.equal(r.out.trim(), "", `must not print results:\n${r.out.slice(0, 200)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing MCP SDK is blamed on the MCP SDK, not on pi-web-access", async () => {
+  // The server is present but the protocol library is not, so the uck CAN resolve
+  // a server and cannot speak MCP to it. Before issue #23 was fixed the SDK was a
+  // static import, so this case never reached any reporting: node died with a raw
+  // ERR_MODULE_NOT_FOUND and a stack trace. Assert the failure SHAPE, not one exact
+  // sentence: (a) names the SDK, (b) never blames pi-web-access, which IS installed
+  // here, (c) exits 1 with nothing on stdout, (d) reports instead of dumping a
+  // stack. Against the pre-fix code this test fails on (d) — measured.
+  //
+  // A stub SDK is deliberate: copying the real one would take the test down the
+  // happy path, and installing nothing would only re-test the case above. The stub
+  // has no `client/` entry point, which is what a missing subpath looks like.
+  const dir = mkdtempSync(path.join(os.tmpdir(), "f-web-access-nosdk-"));
+  try {
+    cpSync(path.join(here, "..", "index.js"), path.join(dir, "index.js"));
+    cpSync(path.join(here, "..", "package.json"), path.join(dir, "package.json"));
+    const server = path.join(here, "..", "node_modules", "pi-web-access", "dist", "mcp-cli.js");
+    if (!existsSync(server)) {
+      // Nothing to stub the server with, so the uck would stop earlier and blame
+      // pi-web-access correctly. Skip loudly rather than assert nothing.
+      return "skipped: install deps first (npm install --prefix web-access)";
+    }
+    cpSync(
+      server,
+      path.join(dir, "node_modules", "pi-web-access", "dist", "mcp-cli.js"),
+      { force: true },
+    );
+    mkdirSync(path.join(dir, "node_modules", "@modelcontextprotocol", "sdk"), { recursive: true });
+    writeFileSync(
+      path.join(dir, "node_modules", "@modelcontextprotocol", "sdk", "package.json"),
+      JSON.stringify({ name: "@modelcontextprotocol/sdk", version: "0.0.0-stub", type: "module" }),
+    );
+    const r = await spawnUckIn(dir, ["search", "x"]);
+    assert.equal(r.status, 1, `expected refusal, got exit ${r.status}; out: ${r.out.slice(0, 200)}`);
+    assert.match(
+      r.err,
+      /@modelcontextprotocol\/sdk/,
+      `must name the package that is actually missing:\n${r.err}`,
+    );
+    assert.doesNotMatch(
+      r.err,
+      /pi-web-access is not installed/,
+      `pi-web-access IS installed in this tree; blaming it is a lie:\n${r.err}`,
+    );
+    assert.doesNotMatch(r.err, /^\s+at /m, `must report, not dump a stack:\n${r.err}`);
+    assert.doesNotMatch(r.err, /ERR_MODULE_NOT_FOUND\]/, `raw node error leaked:\n${r.err}`);
     assert.equal(r.out.trim(), "", `must not print results:\n${r.out.slice(0, 200)}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -16,7 +16,9 @@
 // the same library pi-web-access's own server is built on (it is already in that
 // package's dependency tree). Do not hand-roll framing/handshake here: the SDK is
 // the thing that knows the spec, and a private client would silently drift from
-// every server it talks to.
+// every server it talks to. It is imported LAZILY (loadSdk), not at module scope:
+// a static import would make the module un-loadable without the dependency and
+// print a stack trace where the uck owes install guidance (issue #23).
 //
 // That choice is deliberate and it has a cost worth stating: every call pays a
 // server spawn (~300ms) and the tool result is provider-formatted text, not the
@@ -65,8 +67,10 @@ import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+// The MCP SDK is loaded lazily, in `loadSdk()` — NOT at module scope. A static
+// import here made the module unloadable without the dependency, which killed the
+// uck with a raw ERR_MODULE_NOT_FOUND before any of the reporting below could
+// run. That is what broke the "missing dependency" contract; see loadSdk().
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -137,6 +141,166 @@ function resolveServer(explicit) {
 }
 
 /**
+ * Load the MCP SDK, or report which dependency is missing and how to install it.
+ *
+ * WHY THIS IS LAZY (and why the rule is worth the indirection):
+ * The whole uck used to `import { Client } from "@modelcontextprotocol/sdk/…"`
+ * at module scope. Module resolution happens before any statement runs, so when
+ * the uck's node_modules was absent — a fresh clone, or this suite running in a
+ * tree with deps untracked — node died with a raw ERR_MODULE_NOT_FOUND naming
+ * `@modelcontextprotocol/sdk` and exit 1 came from an unhandled throw. The uck
+ * never got as far as resolveServer(), so the two rules this file promises
+ * (report a missing dependency; never borrow another tree's copy) went
+ * unenforced, and `f web-access` printed a stack trace at its user. That is the
+ * regression issue #23 measured; the fix is to load the SDK only where it is
+ * actually needed, which is inside startSession(), after argv has been validated.
+ *
+ * THE MESSAGE NAMES THE PACKAGE THAT IS ACTUALLY MISSING, AND THAT IS NOT
+ * COSMETIC. The wrong version of this message would blame pi-web-access for an
+ * SDK absence — plausible, since both are this uck's dependencies, and wrong in
+ * the way that wastes someone's afternoon: `resolveServer()` runs first and would
+ * have found the server, so pi-web-access IS installed in exactly the tree where
+ * the SDK branch fires. The reverse confusion is reachable too: the SDK is a
+ * dependency of pi-web-access, so a tree that installed the server can satisfy the
+ * SDK from its own subtree even where this uck's `node_modules` looks bare.
+ * Naming the specifier that Node actually failed on keeps each branch's advice
+ * true. What the existing tests guard — report the missing dependency, name the
+ * install command, exit 1, print nothing on stdout — is unchanged; a `../node_modules`
+ * FALLBACK for the *server* remains refused, which is the borrow they were written
+ * against.
+ *
+ * WHY A BARE `import()` AND NOT `import.meta.resolve(specifier, import.meta.url)`:
+ * I reached for the anchored form first, on the theory that "resolved from THIS
+ * uck's own tree" should be enforced for the library exactly as resolveServer()
+ * does for the server binary. It measured as a NO-OP, in both directions: with the
+ * SDK installed the two forms resolve to the same `dist/esm/client/index.js`, and
+ * with a complete SDK in the PARENT directory and none next to the uck, BOTH forms
+ * walk up and find it (measured side by side, from inside the tree and from an
+ * unrelated cwd). So the anchor buys no strictness, and a bare `import()` is the
+ * simpler thing that does the same job. The honest statement of the guarantee: a
+ * uck's own `node_modules` sits in its own parent chain, so a correct install
+ * always resolves; the library can also be satisfied by a genuine ancestor, which
+ * is NOT the per-uck pinning resolveServer() applies to the server binary.
+ * Tightening that wants an explicit version/identity check after load, not a
+ * resolver trick — the shape check below is the cheap first step.
+ *
+ * Both failure branches keep the shape the tests guard: `f web-access: ` prefix,
+ * exit 1, nothing on stdout, and no server process is ever spawned.
+ */
+let sdkPromise;
+function loadSdk() {
+  sdkPromise ??= (async () => {
+    let clientMod, stdioMod;
+    try {
+      clientMod = await import("@modelcontextprotocol/sdk/client/index.js");
+      stdioMod = await import("@modelcontextprotocol/sdk/client/stdio.js");
+    } catch (e) {
+      reportMissingSdk(e);
+    }
+    if (!clientMod?.Client || !stdioMod?.StdioClientTransport)
+      throw new Error(
+        "@modelcontextprotocol/sdk loaded without Client/StdioClientTransport — check the pinned version",
+      );
+    return { Client: clientMod.Client, StdioClientTransport: stdioMod.StdioClientTransport };
+  })();
+  return sdkPromise;
+}
+
+/**
+ * Report a missing dependency and exit 1 — never a stack trace.
+ *
+ * A failing `import()` rejects, so this runs inside a promise. It deliberately
+ * does NOT `throw` for the missing-dependency case: that would reject
+ * `sdkPromise`, and a rejected cached promise is an unhandled rejection if the
+ * awaiter has other work outstanding. `process.exit(1)` is the shape the rest of
+ * this uck already uses for reporting (`fail()`), and startSession() is the only
+ * caller — nothing observes or recovers from this branch.
+ *
+ * THE MESSAGE NAMES THE PACKAGE THAT IS ACTUALLY MISSING, and Node does not hand
+ * that over neatly. These shapes were measured on Node 26 from a uck whose own
+ * node_modules was manipulated; the "Cannot find" phrasing is NOT stable across
+ * cases, so the classifier reads the code AND the phrasing, not one regex:
+ *   absent package ............ ERR_MODULE_NOT_FOUND, "Cannot find package 'X'"
+ *   installed, no "exports",
+ *     renamed file ............ ERR_MODULE_NOT_FOUND, "Cannot find module '<abs path>'"
+ *   installed WITH "exports",
+ *     renamed subpath ......... ERR_PACKAGE_PATH_NOT_EXPORTED, "subpath './x' is not
+ *                               defined by exports in <package.json path>"
+ *   TRANSITIVE dep of the SDK
+ *     missing (e.g. zod) ...... ERR_MODULE_NOT_FOUND, "Cannot find package 'zod'"
+ *   non-Error rejection ....... anything else
+ * A caret pin (`^1.32.1`) makes the middle two reachable on an ordinary
+ * `npm update`, and the transitive case is reachable from a partial install, so
+ * none of them may print a stack trace. The distinction that matters is WHOSE
+ * package is missing: naming pi-web-access when the SDK is what is absent sends
+ * the user chasing a package they already have, and the reverse is equally wrong.
+ * The executable version of this list is the "a missing MCP SDK is blamed on the
+ * MCP SDK" test in fake.test.mjs, which builds the stub-SDK tree and asserts the
+ * blame. Anything the classifier does not recognise is rethrown rather than
+ * disguised as "go install something" — a fabricated hint is its own small lie.
+ */
+function reportMissingSdk(e) {
+  const msg = e instanceof Error ? e.message : String(e);
+  const code = e && typeof e === "object" && "code" in e ? String(e.code) : "";
+  const rel = path.relative(process.cwd(), here) || ".";
+  const SDK = "@modelcontextprotocol/sdk";
+
+  // Node tells the two kinds of "not found" apart in its PHRASING, not its code:
+  // it quotes a bare package name in `Cannot find package 'X'` only when the
+  // package itself is absent, and falls back to `Cannot find module '<path>'`
+  // when the package resolved but a file inside it is missing (both measured on
+  // Node 26 — see the list above). So `package 'X'` is the only phrase that may
+  // be answered with "X is not installed"; `module '<path>'` must never be,
+  // because `npm install --prefix` cannot un-rename a file.
+  const missingPackage = msg.match(/Cannot find package\s+'([^']+)'/)?.[1];
+  // A path form means the package itself resolved and a file inside it did not.
+  const missingPath = msg.match(/Cannot find module\s+'([^']+)'/)?.[1];
+  const subpath = msg.match(/subpath\s+'([^']+)'/)?.[1];
+  // The SDK package itself is absent: the one case that is honestly "not installed".
+  if (missingPackage === SDK) {
+    err(`'${SDK}' is not installed for this uck`);
+    err("  the uck cannot speak MCP to its server without it");
+    err(`  npm install --prefix ${rel}`);
+    err("  (needs Node >= 22.19; this uck's deps are per-uck and untracked)");
+    process.exit(1);
+  }
+
+  // The SDK is installed and something it needs is not — a renamed file, a
+  // subpath its "exports" map does not declare, or one of its own dependencies.
+  // `fromInsideSdk` is what separates "our pin moved" from "its dependency is
+  // missing": the request came from a file inside the SDK's directory.
+  if (missingPackage || missingPath || subpath) {
+    const fromInsideSdk = /@modelcontextprotocol[/\\]sdk/.test(msg);
+    const askedFor = subpath ?? missingPackage ?? missingPath;
+    if (missingPackage && !fromInsideSdk) {
+      // A third package vanished while loading the SDK from outside its own tree;
+      // name it instead of guessing which of this uck's two deps to blame.
+      err(`'${askedFor}' could not be loaded while starting this uck’s MCP client`);
+      err(`  try: npm install --prefix ${rel}`);
+    } else if (fromInsideSdk && missingPackage) {
+      err(`this uck’s install is incomplete: '${askedFor}' is a dependency of ${SDK}`);
+      err(`  repair it with: npm install --prefix ${rel}`);
+    } else {
+      err(`this uck’s '${SDK}' is installed but does not provide '${askedFor}'`);
+      err("  the installed version moved its layout — check the pin in package.json");
+      err(`  installed copy: ${path.join(here, "node_modules", "@modelcontextprotocol", "sdk")}`);
+    }
+    process.exit(1);
+  }
+
+  if (code === "ERR_MODULE_NOT_FOUND" || code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+    // A resolution failure whose message we cannot parse. Say what is known
+    // (nothing loaded, nothing spawned) without inventing a package name.
+    err(`this uck could not load '${SDK}' (${code || "a module resolution error"})`);
+    err(`  npm install --prefix ${rel}`);
+    process.exit(1);
+  }
+
+  // Not a missing dependency we can name: surface it rather than send the user to npm.
+  throw e;
+}
+
+/**
  * Open one MCP session against the server over stdio, using the official SDK
  * client. The SDK owns framing, the initialize/initialized handshake and
  * timeout/cancel plumbing; this uck only picks the entry point.
@@ -149,6 +313,7 @@ async function startSession(target, timeoutMs) {
   // symlink has no extension and IS executable; a hand-written or test server is
   // `.mjs`/`.ts` and is NOT — spawning one directly is EACCES. So the rule keys on
   // "is it JavaScript", not on "does it lack an extension".
+  const { Client, StdioClientTransport } = await loadSdk();
   const isJs = /\.[cm]?js$/i.test(target);
   const transport = new StdioClientTransport({
     command: isJs ? process.execPath : target,
