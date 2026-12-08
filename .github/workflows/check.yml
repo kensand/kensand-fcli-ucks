@@ -36,6 +36,31 @@ jobs:
           echo "found $n uck(s)"
           test "$n" -ge 1
 
+      - name: dependency install from a clean checkout
+        run: |
+          fails=0; tried=0
+          while read -r d; do
+            [ -n "$d" ] || continue
+            deps=$(node -e '
+              const p = require("./'"$d"'/package.json");
+              console.log(Object.keys({ ...(p.dependencies || {}) }).length);
+            ' 2>/dev/null || echo 0)
+            if [ "$deps" = "0" ]; then echo "skip ${d} (no deps)"; continue; fi
+            tried=$((tried+1))
+            if (cd "$d" && npm install --no-audit --no-fund --loglevel=error) 2>/tmp/dep.txt; then
+              echo "ok   ${d} (${deps} dep(s) installed)"
+            else
+              echo "FAIL ${d}: npm install failed"
+              head -c 600 /tmp/dep.txt
+              fails=$((fails+1))
+            fi
+          done < /tmp/ucks.txt
+          echo "---- dep installs tried: $tried, failures: $fails"
+          test "$fails" -eq 0
+          # Guard the guard: if no uck declared deps, this step proved nothing it
+          # exists to prove, and a green check would be a lie about the deps.
+          test "$tried" -ge 1 || { echo "no uck declared deps - dep check is vacuous"; exit 1; }
+
       - name: register() contract
         run: |
           # A real script, not `node -e` per uck. The inline form had to interpolate
@@ -73,27 +98,3 @@ jobs:
           test "$fails" -eq 0
 
       # Deps are gitignored here, so this is the only place a clean install is proven.
-      - name: dependency install from a clean checkout
-        run: |
-          fails=0; tried=0
-          while read -r d; do
-            [ -n "$d" ] || continue
-            deps=$(node -e '
-              const p = require("./'"$d"'/package.json");
-              console.log(Object.keys({ ...(p.dependencies || {}) }).length);
-            ' 2>/dev/null || echo 0)
-            if [ "$deps" = "0" ]; then echo "skip ${d} (no deps)"; continue; fi
-            tried=$((tried+1))
-            if (cd "$d" && npm install --no-audit --no-fund --loglevel=error) 2>/tmp/dep.txt; then
-              echo "ok   ${d} (${deps} dep(s) installed)"
-            else
-              echo "FAIL ${d}: npm install failed"
-              head -c 600 /tmp/dep.txt
-              fails=$((fails+1))
-            fi
-          done < /tmp/ucks.txt
-          echo "---- dep installs tried: $tried, failures: $fails"
-          test "$fails" -eq 0
-          # Guard the guard: if no uck declared deps, this step proved nothing it
-          # exists to prove, and a green check would be a lie about the deps.
-          test "$tried" -ge 1 || { echo "no uck declared deps - dep check is vacuous"; exit 1; }
