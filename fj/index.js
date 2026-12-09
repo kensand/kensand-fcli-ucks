@@ -1178,7 +1178,7 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   // --job/--out come from the same paired walk that produces the positionals
   // (parseFlags), never from indexOf(t)+1: one command line must not answer
   // twice. The index walk is what took "--repo" as the output directory.
-  const { jobFilter, outDir, values } = flagValues(rest);
+  const { repo: repoFlag, jobFilter, outDir } = flagValues(rest);
   // Positional collection must know that a flag CONSUMES its value. The old
   // shape was `rest.filter((t) => !known.has(t)).join(" ")` over a `known` set
   // of the tokens this function happens to have picked up -- which excluded the
@@ -1211,8 +1211,8 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
   if (!grep && !outDir) {
     err(
       "nothing to do: pass a grep pattern and/or --out <dir> to keep the raw logs." +
-      (values["--repo"] !== undefined
-        ? ` (a --repo value is an argument, not a pattern: --repo ${values["--repo"]})`
+      (repoFlag !== undefined
+        ? ` (a --repo value is an argument, not a pattern: --repo ${repoFlag})`
         : ""),
     );
   }

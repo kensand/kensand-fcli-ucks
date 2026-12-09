@@ -333,6 +333,37 @@ test("--repo <justaword> is rejected at the flag and names the value", async () 
   assert.equal(r.requests.length, 0, `a request went out anyway; stderr: ${r.err}`);
 });
 
+test("the bare `joblogs` subcommand validates --repo too, not just runs --joblogs", async () => {
+  // Same bad --repo value as the test above, reached through the OTHER door. The
+  // usage advertises `f fj joblogs <run_id> ...` as its own subcommand, and
+  // cmdActionsRuns dispatches it to cmdJoblogs WITHOUT a --joblogs token, so this
+  // path never went through the runs validation. Measured on the rebased fix,
+  // pre-repair, the caller got a raw TypeError instead of a message naming the
+  // flag:
+  //   $ f fj joblogs 1 --repo justaword
+  //   TypeError: Cannot read properties of undefined (reading '--repo')
+  // because cmdJoblogs destructured `values` from flagValues(), which returns
+  // { repo, jobFilter, outDir } and has no `values` key. A crash is at least
+  // loud, but it names neither the flag nor the value, so it is the same class
+  // of wrong answer: the caller cannot tell what to fix. A throw is the failure
+  // here -- the harness re-throws anything that is not an exit(), which is what
+  // With no pattern and no --out there is nothing to grep, so the honest message
+  // is the "nothing to do" one -- and it still has to name --repo and its value.
+  // makes this rung fail rather than silently report nothing.
+  const r = await fj(["joblogs", "99999967", "--repo", "justaword"], {
+    setup: (base) => ({ cwd: cloneIn(base, "fake/owner-repo") }),
+  });
+  assert.match(r.err, /--repo/, `no message named the flag; stderr: ${r.err}`);
+  assert.match(r.err, /justaword/, `the message must name the offending value. stderr: ${r.err}`);
+  assert.doesNotMatch(
+    r.err,
+    /TypeError|Cannot read properties|is not a function/,
+    `the caller got an internal error instead of a flag diagnosis. stderr: ${r.err}`,
+  );
+  assert.notEqual(r.code, 0, `a rejected --repo must not exit 0; exit ${r.code}; stderr: ${r.err}`);
+  assert.equal(r.requests.length, 0, `a request went out anyway; stderr: ${r.err}`);
+});
+
 test("--repo with no value is rejected at the flag, not in parseRepoPath", async () => {
   // Measured pre-fix, in a clone of fake/owner-repo (so no --repo is in play):
   //   $ f fj runs 99999981 --joblogs FAIL --repo
