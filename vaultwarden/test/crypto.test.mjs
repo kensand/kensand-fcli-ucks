@@ -123,15 +123,42 @@ const vault = {
 /* ---------------------------------- tests -------------------------------- */
 
 // Independent cross-check. @noble/hashes is a dev-only reference (the uck itself
-// stays zero-dep); these tests skip silently when it is not installed.
+// stays zero-dep).
+//
+// This used to read "these tests skip silently when it is not installed" and to
+// swallow the import with `catch { /* reference impl absent */ }`. That comment was
+// the bug, not the documentation of it. Measured on Node 26, a suite shaped like
+// this one reports `pass N, fail 0, exit 0` whether or not the dependency resolved,
+// because an unrelated passing test looks identical either way — so on a clean
+// checkout vaultwarden/test/run-all.mjs printed "all 5 suites passed" and exited 0
+// while this cross-check had silently degraded to self-consistency only. "Missing
+// deps should be loud": a skip is allowed for a genuinely optional reference, but it
+// must print the reason and how to get it back, and it must never be silent.
 let NOBLE = null;
+let NOBLE_ABSENT = null;
 try {
   const [h, s2] = await Promise.all([
     import("/tmp/hkdfcheck/node_modules/@noble/hashes/hkdf.js"),
     import("/tmp/hkdfcheck/node_modules/@noble/hashes/sha2.js"),
   ]);
   NOBLE = { extract: h.extract, expand: h.expand, sha256: s2.sha256 };
-} catch { /* reference impl absent */ }
+} catch (e) {
+  // Recorded, not discarded, and reported below. Rethrowing is wrong too: this is an
+  // optional reference implementation, so failing the suite would blame the box.
+  NOBLE_ABSENT = e && e.code ? `${e.code}` : String(e);
+}
+if (!NOBLE) {
+  console.log(
+    "\nSKIP the @noble/hashes cross-check — the reference implementation is not present\n" +
+      `  reason: ${NOBLE_ABSENT} resolving /tmp/hkdfcheck/node_modules/@noble/hashes\n` +
+      "  what that costs: HKDF below is checked against the RFC 5869 vectors ONLY, so it\n" +
+      "    proves this client agrees with the RFC and NOT that it agrees with a second\n" +
+      "    independent implementation. A shared misunderstanding of Bitwarden's stretch\n" +
+      "    would pass every assertion here.\n" +
+      "  fix: mkdir -p /tmp/hkdfcheck && cd /tmp/hkdfcheck && npm init -y && npm i @noble/hashes\n" +
+      "  THIS CROSS-CHECK CONTRIBUTED ZERO COMPARISONS.\n",
+  );
+}
 
 await t("HKDF-Expand matches RFC 5869 A.1/A.3 (and @noble when present)", () => {
   // Bitwarden's "stretch" is HKDF-Expand with the masterKey used directly as the

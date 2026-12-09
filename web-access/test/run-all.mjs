@@ -3,52 +3,47 @@
 //
 //   node web-access/test/run-all.mjs
 //
-// Why a runner instead of `node --test test/`: two suites, and the live one needs
-// the dependency installed. A glob run would either report the live suite as
-// broken in a fresh clone or quietly pass on nothing, so this script states which
-// suites it ran and which it skipped, and fails on a real failure only.
+// Rewritten onto test/lib/run-suite.mjs so this uck reports a missing dependency
+// the same way fj does. What it did before, measured on a clean checkout with no
+// node_modules, was the failure mode the operator's "missing deps should be loud"
+// is aimed at:
+//
+//   fake.test.mjs: FAILED (exit 1)      <- actually a missing SDK, but reported as
+//                                          a broken TEST; the real message was
+//                                          `AssertionError: 1 !== 0`
+//   live.test.mjs: ok                   <- actually skipped all 7 tests
+//   RESULT: FAIL — 1 of 2 suite(s) failed
+//
+// Both halves were wrong. The SDK gap was dressed up as a test bug, and the suite
+// that genuinely ran nothing was labelled "ok". Now: a missing required dep prints
+// the package, the uck and `npm install --prefix web-access` and exits 1 without
+// running anything; the live suite (real server, real network, provider API keys)
+// is declared optional and skips LOUDLY with its reason — and a provider-key
+// failure inside it stays a failure, because a suite that ran is not "skipped".
 //
 // Exit status is the product of the suite exit statuses. Do not add a summary line
-// that can be read as healthy while a suite failed: the summary repeats the exit
-// status explicitly because a tally alone (measured, elsewhere in this repo: a
-// gate printed "7/7 … INCOMPLETE" and looked green) is the first thing a skimming
-// reader trusts.
-
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+// that can be read as healthy while a suite failed.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { main } from "../../test/lib/run-suite.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const SERVER = path.join(here, "..", "node_modules", ".bin", "pi-web-access-mcp");
 
-const suites = [
-  { file: "fake.test.mjs", needsDeps: false },
-  // The live suite skips its own tests when the server is absent, but running it
-  // anyway is the point: a skip is visible, an omission is not.
-  { file: "live.test.mjs", needsDeps: false },
-];
-
-let failed = 0;
-const ran = [];
-for (const s of suites) {
-  const file = path.join(here, s.file);
-  const r = spawnSync(process.execPath, ["--test", file], { stdio: "inherit" });
-  const ok = r.status === 0;
-  if (!ok) failed++;
-  ran.push(`${s.file}: ${ok ? "ok" : `FAILED (exit ${r.status})`}`);
-}
-
-if (!existsSync(SERVER)) {
-  process.stdout.write(
-    "\nnote: pi-web-access is not installed, so the live suite skipped every test.\n" +
-      "      install it with: npm install --prefix web-access\n",
-  );
-}
-
-process.stdout.write(`\nsuites: ${ran.join(", ")}\n`);
-if (failed) {
-  process.stdout.write(`RESULT: FAIL — ${failed} of ${suites.length} suite(s) failed (exit 1)\n`);
-  process.exit(1);
-}
-process.stdout.write(`RESULT: PASS — all ${suites.length} suites exited 0\n`);
+main({
+  uck: "web-access",
+  here,
+  // `@modelcontextprotocol/sdk` and `pi-web-access` are both required: the uck
+  // cannot speak MCP without the SDK, and fake.test.mjs drives the uck through a
+  // server it resolves from node_modules. Nothing here is optional at the
+  // dependency level, so `optionalDeps` stays empty on purpose.
+  optionalSuites: ["live.test.mjs"],
+  optionalWhy: {
+    "live.test.mjs":
+      "drives the real pi-web-access MCP server against real search providers, which " +
+      "needs outbound network and provider API keys that a CI box or a sandbox does " +
+      "not have. Measured with deps installed and no keys: 'Auto provider search " +
+      "failed' — a property of the box, not of this uck. Export the provider keys " +
+      "pi-web-access documents to run it (the offline fake.test.mjs suite covers the " +
+      "protocol path and is NOT skippable).",
+  },
+});

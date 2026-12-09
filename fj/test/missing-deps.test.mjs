@@ -167,13 +167,103 @@ test("the runner prechecks the SDK and says so instead of failing 11 tests", asy
   // run-all.mjs is the entry point a contributor reaches for, and the one that
   // produced "2 of 3 suites FAILED" over 22 identical module paths. Its contract
   // is: name the remedy, run nothing, exit non-zero.
-  const src = (await import("node:fs")).readFileSync(path.join(here, "run-all.mjs"), "utf8");
-  assert.match(src, /npm install --prefix/, "run-all must print the install command");
-  assert.match(src, /process\.exit\(1\)/, "run-all must fail, not warn");
-  // The ordering is the whole point: a precheck that runs after the first suite
-  // has already failed 11 tests is a footnote.
-  assert.ok(
-    src.indexOf("sdkResolves") < src.indexOf("spawnSync(process.execPath, [\"--test-reporter"),
-    "the SDK precheck must run before any suite spawns",
-  );
+  //
+  // This used to be asserted by grepping run-all.mjs's SOURCE for
+  // /npm install --prefix/ and /process\.exit\(1\)/ and by comparing the character
+  // index of "sdkResolves" with the index of the spawn call. Both were VACUOUS, and
+  // the first one was caught red-handed by this very change: rewriting run-all.mjs
+  // into a three-line call to the shared harness left those regexes satisfied by
+  // PROSE IN THE HEADER COMMENT while the file itself contained no such code. A
+  // guard that passes because someone wrote a sentence about it is the failure mode
+  // this repo says it rejects hardest, so the assertions below now drive the real
+  // function and observe what it does.
+  const mod = await import(path.join(here, "..", "..", "test", "lib", "run-suite.mjs"));
+  const { runSuiteMain, hooks } = mod;
+
+  const realSpawn = hooks.spawnSync;
+  const calls = [];
+  const realExit = process.exit;
+  const written = [];
+  const realWrite = process.stderr.write.bind(process.stderr);
+  try {
+    hooks.spawnSync = (cmd, argv, opts) => {
+      void opts;
+      calls.push([cmd, ...argv].join(" "));
+      return { status: 0, signal: null, stdout: "# tests 1\n# pass 1\n# fail 0\n", stderr: "" };
+    };
+    process.stderr.write = (chunk) => {
+      written.push(String(chunk));
+      return true;
+    };
+
+    // (a) With the SDK unresolvable: refuse, print the fix, spawn NOTHING, exit 1.
+    //     fj has no node_modules in a bare clone, which is the state under test and
+    //     the state this suite is running in whenever it skips test 3 above.
+    const code = runSuiteMain({
+      uck: "fj",
+      here,
+      // Force the missing-dep branch regardless of whether this box has the SDK
+      // installed, so the guard is exercised in both worlds instead of silently
+      // asserting nothing on a machine that happens to be fully installed.
+      deps: ["@llamaduck/forgejo-ts"],
+      forceMissingForTest: true,
+    });
+    const out = written.join("");
+    assert.equal(code, 1, `a missing SDK must exit 1, got ${code}`);
+    assert.match(out, /npm install --prefix \S/, "must print the install command");
+    assert.match(out, /@llamaduck\/forgejo-ts/, "must name the missing package");
+    assert.match(out, /install gap, not a test failure/, "must say it is NOT a test failure");
+    assert.deepEqual(calls, [], `must run no suites when a dependency is missing, ran:\n${calls.join("\n")}`);
+  } finally {
+    hooks.spawnSync = realSpawn;
+    process.stderr.write = realWrite;
+    process.exit = realExit;
+  }
+});
+
+test("the runner refuses to call a suite green when it reports no test summary", async () => {
+  // The other half: a suite that exits 0 having accounted for zero tests must not
+  // be tallied as a pass. Driven through the same seam, with fake suites that look
+  // perfectly healthy on exit code alone.
+  const { runSuiteMain, hooks } = await import(path.join(here, "..", "..", "test", "lib", "run-suite.mjs"));
+  const realSpawn = hooks.spawnSync;
+
+  // Both shapes matter and they are different bugs: a suite that prints NO summary
+  // line, and a suite that prints a well-formed summary declaring zero tests. The
+  // second one initially survived mutation testing against this file — disabling the
+  // `tap.tests === 0` branch left the run green — because this test only fed it the
+  // first shape. A guard tested against one of the two states it exists to catch is
+  // the same false confidence as a guard tested against none.
+  const shapes = [
+    { name: "no summary at all", stdout: "ok 1 - everything is fine\n", want: /NO USABLE TEST SUMMARY/ },
+    {
+      name: "a well-formed summary reporting zero tests",
+      stdout: "# tests 0\n# pass 0\n# fail 0\n# skipped 0\n# todo 0\n",
+      want: /RAN ZERO TESTS/,
+    },
+  ];
+
+  for (const shape of shapes) {
+    const stdoutChunks = [];
+    const realWrite = process.stdout.write.bind(process.stdout);
+    try {
+      hooks.spawnSync = () => ({ status: 0, signal: null, stdout: shape.stdout, stderr: "" });
+      process.stdout.write = (c) => {
+        stdoutChunks.push(String(c));
+        return true;
+      };
+      const code = runSuiteMain({
+        uck: "fj",
+        here,
+        deps: [],
+        suites: [`synthetic-${shape.name.replace(/\W+/g, "-")}.test.mjs`],
+      });
+      const out = stdoutChunks.join("");
+      assert.equal(code, 1, `suite shape "${shape.name}": must fail the run, got exit ${code}`);
+      assert.match(out, shape.want, `suite shape "${shape.name}": must name the reason, printed:\n${out}`);
+    } finally {
+      hooks.spawnSync = realSpawn;
+      process.stdout.write = realWrite;
+    }
+  }
 });
