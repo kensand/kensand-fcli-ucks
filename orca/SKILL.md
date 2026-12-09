@@ -142,9 +142,12 @@ what fails when those regress.
 - **guanaco** — `10.1.0.7:8000`, sglang, single server. Slower, energy efficient. Exposes **no**
   capability/effort list, so do not assume an `--effort` value works there.
 
-Same model id means `--model` is what switches machines: `--model guanaco/ai` runs a worker on the
-efficient box, `--model fennec/ai` on the fast one. Omitting it inherits the launching session's
-provider — which is fennec for Maw's own chat (`$PI_PROVIDER`), so "default" is the expensive box.
+Providers were consolidated on 2026-12-09 into ONE provider, `llm.kensand.net`, whose model ids
+*encode the machine*: `fennec-ai` and `guanaco-ai`. So the switch is the model id, not the provider —
+`--model llm.kensand.net/guanaco-ai` runs a worker on the efficient box,
+`--model llm.kensand.net/fennec-ai` on the fast one. Bare `fennec/ai` and `guanaco/ai` no longer
+resolve; `settings.json` `defaultProvider`/`defaultModel` now read `llm.kensand.net` / `fennec-ai`.
+Omitting `--model` inherits the launching session's model, which is the fennec (expensive) box.
 
 ## Flag handling: `bool` and `value` are not synonyms
 
