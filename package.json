@@ -1,0 +1,14 @@
+{
+  "name": "kensand-fcli-ucks",
+  "private": true,
+  "type": "module",
+  "description": "Repo-root test entry point. This bucket is NOT an npm package and is never published; nothing here is installable and no uck depends on this file. It exists because `node --test test/` (issue #17) needed a satisfiable command, and because npm scripts are the one place a contributor's `npm test` and CI's step can be pointed at the same thing.",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "test": "node test/run-all.mjs",
+    "test:node": "node --test test/",
+    "test:uck": "node test/run-all.mjs --quiet"
+  }
+}

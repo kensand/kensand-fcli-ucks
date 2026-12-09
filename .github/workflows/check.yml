@@ -97,4 +97,29 @@ jobs:
           echo "---- register() failures: $fails"
           test "$fails" -eq 0
 
+      # The suites. Until now CI ran NONE of them: the only "test" strings in this file
+      # were shell `test` builtins, so fifteen files across five ucks were green-by-absence
+      # and a red suite could merge forever. The dep step above is what makes this step
+      # meaningful — it installs each uck's node_modules, so a MISSING-dep refusal here
+      # is a real install break rather than a bare clone (locally, that same refusal is
+      # the honest answer and prints `npm install --prefix <uck>`).
+      #
+      # test/run-all.mjs, not `node --test test/`, because the deliverable is the per-uck
+      # pass/fail/skipped-with-reason summary — "which suites actually ran?" (issue #17).
+      # Both commands run the same guards; only this one prints the table.
+      - name: test suites (per-uck, with a loud missing-dep report)
+        run: node test/run-all.mjs
+
+      # The guard's guard. If the step above ever runs zero suites it is decoration, so
+      # require it to have reported at least one suite that ACTUALLY RAN, by name.
+      - name: the test step proved something
+        run: |
+          node test/run-all.mjs --quiet > /tmp/tests.txt 2>&1 || true
+          cat /tmp/tests.txt
+          # "suites that ACTUALLY RAN: N" is the line the whole change exists to print.
+          ran=$(sed -n 's/.*suites that ACTUALLY RAN: \([0-9]\+\).*/\1/p' /tmp/tests.txt)
+          test -n "$ran" || { echo "the root runner printed no 'suites that ACTUALLY RAN' line"; exit 1; }
+          test "$ran" -ge 1 || { echo "zero suites ran: the test step is vacuous"; exit 1; }
+          echo "confirmed: $ran uck suite(s) really executed"
+
       # Deps are gitignored here, so this is the only place a clean install is proven.
