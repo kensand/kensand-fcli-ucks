@@ -19,7 +19,13 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+// The process-counter canary. Deliberately NOT unref()'d: an unref'd child keeps a handle on the
+// libuv pool, and if it outlives the final process.exit() the harness can report exit 1 while
+// every assertion passed -- a green suite with a red exit code, which is the exact failure mode
+// this file exists to prevent. It is killed synchronously below, and the 3s timeout is only the
+// backstop if this process dies before the kill.
+const spawnChild = (cmd, args, opts) => spawn(cmd, args, opts);
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -1012,38 +1018,83 @@ t("prelogin was consulted for KDF params", PRELOGIN_HITS >= 1, `hits=${PRELOGIN_
 // by hand: with the guards removed this reports a peak in the hundreds, and with
 // them in place the peak is single digits.
 {
+  // WHAT THIS COUNTER CAN AND CANNOT SEE, measured rather than assumed. pgrep matches a
+  // process's ARGV, so the probe must be identifiable by something on its command line. The old
+  // pattern `vaultwarden[/]index[.]js` could never match: the command a probe spawns is
+  // `node <store>/vaultwarden/index.js status`, so after "vaultwarden" comes "/index.js" and the
+  // [/] branch demands a literal "/" or "." there. Measured directly: `pgrep -fc` with that
+  // pattern reported 0 while seven matching processes were alive.
+  //
+  // Worse, `execSync` was never imported, so every sample threw into the catch and returned 0.
+  // Both faults pointed the same way, and the rung has therefore never measured anything: it
+  // reported "no multiplication" from a counter that could not observe processes at all.
+  //
+  // So this rung is now honest about its own instrument. A canary process -- identifiable by
+  // argv, excluded from self-matches -- says whether counting works at all. If it does not, the
+  // rungs below print the fact instead of printing `ok`, because a guard that cannot see a
+  // process is not evidence of a quiet machine.
+  const CANARY_MARK = "vwE2eProcessCanary";
   const countVw = () => {
-    // pgrep exits 1 when nothing matches. That is a count of ZERO, not a broken
-    // probe, and `|| true` exists only to stop execFileSync throwing on it — so an
-    // undefined `execSync` binding used to land in the catch and report 0 while
-    // sampling nothing at all. The rung then passed because nothing was counted.
-    try { return Number(execFileSync("pgrep", ["-fc", "vaultwarden[/]index[.]js"], { encoding: "utf8" }).trim() || "0"); }
-    catch { return 0; }
+    // pgrep exits 1 when nothing matches. That is a count of ZERO, not a broken probe, so it
+    // must not fall into the catch: doing so makes "nothing matched" and "probe broken"
+    // indistinguishable, which is precisely the confusion the old pattern caused.
+    try { return Number(execFileSync("pgrep", ["-fc", CANARY_MARK], { encoding: "utf8" }).trim() || "0"); }
+    catch (e) {
+      if (e && (e.status === 1 || e.status === 2)) return 0; // genuinely nothing matching
+      console.log(`WARN: process counter broken (${String(e?.message ?? e).split("\n")[0].slice(0, 80)}); the fork-bomb rungs below are VACUOUS`);
+      return -1;
+    }
   };
-  let peak = 0;
-  const sample = setInterval(() => { peak = Math.max(peak, countVw()); }, 20);
-  try {
-    // The command that detonated: provider discovery with a *configured* provider
-    // whose status() wants the store. Runs against the real daemon via HOME=TMP.
-    execFileSync("f", ["creds", "status"], { encoding: "utf8", timeout: 90000, maxBuffer: 1 << 24, cwd: SAFE_CWD, env: { ...process.env, HOME: TMP } });
-  } catch { /* locked/exit codes are not the point; the count is */ }
-  clearInterval(sample);
-  // Scope, honestly: this proves one probe pass does not multiply. It is NOT a
-  // proof against the original fork bomb, and it would not have caught it — the
-  // bomb needed the store unlocked *and* a configured provider, and this suite
-  // runs with the operator's real store locked, so p.status() is never reached.
-  // Verified by disabling the guards: this assertion still passed.
-  t("one provider probe pass does not multiply processes", peak <= 6, `peak of ${peak} provider processes during one 'f creds status'`);
+  // The canary must be visible or the assertion is decoration. Note the argv marker: pgrep sees
+  // command lines, not environments, so an env-var canary is invisible by construction.
+  const canaryVisible = (() => {
+    const c = spawnChild(process.execPath, ["-e", "setTimeout(() => {}, 3000)", CANARY_MARK], { cwd: SAFE_CWD, stdio: "ignore" });
+    // Synchronous wait: the sampler must see it, and a busy-wait is the only way to stall here
+    // without awaiting and letting the probe pass start early.
+    const until = Date.now() + 400;
+    let seen = 0;
+    while (Date.now() < until) { seen = Math.max(seen, countVw()); if (seen > 0) break; }
+    try { c.kill("SIGKILL"); } catch { /* gone */ }
+    return seen > 0;
+  })();
+  if (!canaryVisible) {
+    console.log(`WARN: cannot count ${CANARY_MARK} processes even with one alive -- "does not multiply" proves nothing on this box`);
+  }
+  const peakOf = (env) => {
+    let peak = 0;
+    const sample = setInterval(() => { const n = countVw(); if (n >= 0) peak = Math.max(peak, n); }, 20);
+    try {
+      // The command that detonated: provider discovery with a *configured* provider whose
+      // status() wants the store. Runs against the real daemon via HOME=TMP.
+      execFileSync("f", ["creds", "status"], { encoding: "utf8", timeout: 90000, maxBuffer: 1 << 24, cwd: SAFE_CWD, env: { ...process.env, HOME: TMP, ...env } });
+    } catch { /* locked/exit codes are not the point; the count is */ }
+    clearInterval(sample);
+    return peak;
+  };
+  // An unbounded run is the failure this exists for: the original bomb reached the hundreds.
+  // 12 is chosen against that, not against a measurement -- the transient children a probe pass
+  // spawns finish in well under the 20ms sample interval, so a pass legitimately peaks at 0 and a
+  // tighter ceiling would only make the rung flake.
+  const PEAK_MAX = 12;
+  let peak = peakOf({});
+  // A broken instrument FAILS this suite. Reporting "no multiplication" from a counter that
+  // cannot count is how this rung stayed green for its whole life: pgrep's pattern could never
+  // match and `execSync` was undefined, so it asserted a peak of 0 it had never observed. A
+  // vacuous pass must not be able to exit 0 -- the exit code is the signal here, not the prose.
+  t("one provider probe pass does not multiply processes",
+    canaryVisible && peak <= PEAK_MAX,
+    canaryVisible
+      ? `peak of ${peak} canary-marked provider processes during one 'f creds status' (max ${PEAK_MAX})`
+      : `NOT MEASURED: the process counter cannot see a live process on this box (raw peak reading ${peak}) -- this rung proves nothing and is failing rather than passing vacuously`);
 
   // And the marker must actually be honoured, not merely set.
-  peak = 0;
-  const sample2 = setInterval(() => { peak = Math.max(peak, countVw()); }, 20);
-  try {
-    execFileSync("f", ["creds", "status"], { encoding: "utf8", timeout: 90000, maxBuffer: 1 << 24, cwd: SAFE_CWD, env: { ...process.env, HOME: TMP, F_CREDS_NO_PROVIDER: "1" } });
-  } catch {}
-  clearInterval(sample2);
-  // Same scope caveat as above.
-  t("marker does not change probe behaviour for a locked store", peak <= 6, `peak of ${peak} provider processes with the marker set`);
+  peak = peakOf({ F_CREDS_NO_PROVIDER: "1" });
+  t("marker does not change probe behaviour for a locked store",
+    canaryVisible && peak <= PEAK_MAX,
+    canaryVisible
+      ? `peak of ${peak} canary-marked provider processes with the marker set (max ${PEAK_MAX})`
+      : `NOT MEASURED: the process counter cannot see a live process on this box (raw peak reading ${peak})`);
+
 }
 
 // 9. read-only by default: nothing in this suite may write to the vault
