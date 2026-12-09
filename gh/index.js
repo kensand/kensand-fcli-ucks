@@ -91,15 +91,35 @@ function daemonCall(req, socketPath) {
     c.on("error", (e) => reject(e));
   });
 }
+/**
+ * The raw lockfile read. FALLBACK ONLY, and it is not an oracle about open/closed.
+ *
+ * `f creds unlock --permanent` (the key-file path) leaves `.creds-daemon` with
+ * `permanent:true` and NO usable `ttl`, so the `start + ttl*1000` arithmetic below
+ * evaluates to NaN, the comparison is false, and this returns null for a store that
+ * is genuinely open. That is CONTRACT C0 (creds/CONTRACT.md): a uck must ASK creds
+ * whether the store is open, never infer it here. `f ssh` carried exactly this bug
+ * and fixed it by asking (see ssh/index.js `storeOpen`).
+ */
 function credsUnlocked() {
   let lf; try { lf = JSON.parse(fs.readFileSync(path.join(F, ".creds-daemon"), "utf8")); } catch { return null; }
-  if (!lf || !lf.pid || !lf.start || !lf.ttl) return null;
+  if (!lf || !lf.pid) return null;
   try { process.kill(lf.pid, 0); } catch { return null; }
+  // A permanent unlock has no ttl. "No ttl because permanent" is OPEN, not expired;
+  // conflating the two is what made a healthy store read as locked.
+  if (lf.permanent === true || lf.ttl == null || !Number.isFinite(lf.ttl)) {
+    return { remainingMs: Infinity, socket: lf.socket, permanent: true };
+  }
   const rem = lf.start + lf.ttl * 1000 - Date.now();
   return rem > 0 ? { remainingMs: rem, socket: lf.socket } : null;
 }
 async function resolveCreds(flagToken, flagUrl, credsApi, opts = {}) {
-  const state = credsUnlocked();
+  // C0: creds is asked FIRST (inside `read`, below). The lockfile is read only when
+  // there is no credsApi to ask, so it is never the thing that decides locked vs
+  // open — reading it first is how `f gh` could report "creds are locked" right
+  // next to `f creds status` saying "unlocked (permanent)".
+  const peeked = !credsApi || typeof credsApi.resolveCred !== "function";
+  const state = peeked ? credsUnlocked() : null;
   // Structural first (CredsError.kind from credsApi.version >= 1), message
   // fallback for older creds builds. Contract: never match message wording.
   const classify = (e) => {
@@ -151,7 +171,10 @@ async function resolveCreds(flagToken, flagUrl, credsApi, opts = {}) {
       if (p.token) return { token: p.token, src: `creds:${name}`, base: resolveBase(flagUrl) || p.url };
     }
   }
-  if (!state) return { token: null, src: null, reason: "locked" };
+  // Only a store creds itself refused to answer for counts as locked. When creds
+  // answered (the credsApi path) and simply had no such name, the answer is
+  // `unset`, whatever the lockfile arithmetic said.
+  if (peeked && !state) return { token: null, src: null, reason: "locked" };
   return { token: null, src: null, reason: "unset" };
 }
 function needToken(c) {
@@ -410,4 +433,5 @@ export function register(_ctx) {
     },
   };
 }
+export { resolveCreds };
 export default { register };

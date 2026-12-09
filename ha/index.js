@@ -133,11 +133,20 @@ function daemonCall(req, socketPath) {
   });
 }
 
+/**
+ * The raw lockfile read. FALLBACK ONLY — see CONTRACT C0 (creds/CONTRACT.md).
+ * A permanent unlock carries no usable `ttl`, so the ttl arithmetic alone reads a
+ * genuinely open store as locked; `permanent`/ttl-less is therefore OPEN, not expired.
+ * This must never be the thing that decides locked vs open when a credsApi exists.
+ */
 function credsUnlocked() {
   let lf;
   try { lf = JSON.parse(fs.readFileSync(path.join(F, ".creds-daemon"), "utf8")); } catch { return null; }
-  if (!lf || !lf.pid || !lf.start || !lf.ttl) return null;
+  if (!lf || !lf.pid) return null;
   try { process.kill(lf.pid, 0); } catch { return null; }
+  if (lf.permanent === true || lf.ttl == null || !Number.isFinite(lf.ttl)) {
+    return { remainingMs: Infinity, socket: lf.socket, permanent: true };
+  }
   const remainingMs = lf.start + lf.ttl * 1000 - Date.now();
   return remainingMs > 0 ? { remainingMs, socket: lf.socket } : null;
 }
@@ -153,7 +162,11 @@ async function resolveHa(flagUrl, flagToken, credsApi, opts = {}) {
   const host = base ? hostFromUrl(base) : null;
   const hostNames = host && host.includes(":") ? [host, host.split(":")[0]] : host ? [host] : [];
 
-  const state = credsUnlocked();
+  // C0: creds is asked first (inside `read`). The lockfile is consulted only when
+  // there is no credsApi to ask, so a permanent unlock the lockfile cannot see can
+  // never make this report "locked".
+  const peeked = !credsApi || typeof credsApi.resolveCred !== "function";
+  const state = peeked ? credsUnlocked() : null;
   // Structural first (CredsError.kind), message fallback for older creds.
   const classify = (e) => {
     const k = e && e.kind;
@@ -234,7 +247,7 @@ async function resolveHa(flagUrl, flagToken, credsApi, opts = {}) {
 
   // separate host cred: `ha-host` or `<host>-host` (value = base url)
   let hostCred = null, hostCredName = null;
-  if (state || opts.waitMs) {
+  if (state || opts.waitMs || (credsApi && typeof credsApi.resolveCred === "function")) {
     const hostCredNames = [...new Set(provisionalHost
       ? ["ha-host", provisionalHost + "-host", provisionalHost.split(":")[0] + "-host"]
       : ["ha-host", "ha"])];
@@ -259,7 +272,7 @@ async function resolveHa(flagUrl, flagToken, credsApi, opts = {}) {
   if (flagToken) { token = flagToken; src = "--token"; }
   else if (process.env.HA_TOKEN) { token = process.env.HA_TOKEN; src = "HA_TOKEN"; }
   else if (parts && parts.token) { token = parts.token; src = `creds:${combinedName}`; }
-  else if (state || opts.waitMs) {
+  else if (state || opts.waitMs || (credsApi && typeof credsApi.resolveCred === "function")) {
     const tokenNames = [...new Set(resolvedHost ? ["ha-token", resolvedHost + "-token", resolvedHost.split(":")[0] + "-token"] : ["ha-token", "ha"])];
     for (const name of tokenNames) {
       const v = await read(name);
@@ -1290,4 +1303,5 @@ export function register(_ctx) {
   };
 }
 
+export { resolveHa };
 export default { register };

@@ -29,7 +29,15 @@ import path from "node:path";
 
 const F = path.join(process.env.HOME ?? "", ".f");
 
-/** Unlocked-and-has-time-left state, from the lockfile (never blocks). */
+/**
+ * Unlocked-and-has-time-left state, from the lockfile. FALLBACK ONLY.
+ *
+ * CONTRACT C0 (creds/CONTRACT.md): ask creds, do not peek. A permanent unlock
+ * (`f creds unlock --permanent`) writes no usable `ttl`, so the ttl arithmetic is
+ * NaN, this returns null, and a caller that treats null as "locked" disagrees with
+ * `f creds status`. `permanent`/ttl-less is OPEN; and when a credsApi exists this
+ * function must not be the thing that answers the question at all.
+ */
 export function credsUnlocked() {
   let lf;
   try {
@@ -37,11 +45,14 @@ export function credsUnlocked() {
   } catch {
     return null;
   }
-  if (!lf?.pid || !lf?.start || !lf?.ttl) return null;
+  if (!lf?.pid) return null;
   try {
     process.kill(lf.pid, 0); // liveness only
   } catch {
     return null;
+  }
+  if (lf.permanent === true || lf.ttl == null || !Number.isFinite(lf.ttl)) {
+    return { remainingMs: Infinity, socket: lf.socket, permanent: true };
   }
   const remainingMs = lf.start + lf.ttl * 1000 - Date.now();
   return remainingMs > 0 ? { remainingMs, socket: lf.socket } : null;
@@ -99,19 +110,17 @@ export async function resolveCred({ names, flagToken, envVars = {}, credsApi, wa
   const list = (Array.isArray(names) ? names : [names]).filter(Boolean);
   if (!list.length) return { token: null, src: null, reason: "no-names" };
 
-  const state = credsUnlocked();
-  if (!state) {
-    if (waitMs && credsApi && typeof credsApi.wait === "function") {
-      try {
-        for (const name of list) {
-          const v = await credsApi.wait(name, { timeout: waitMs });
-          if (v != null && v !== "") return { token: v, src: `creds:${name} (waited)` };
-        }
-      } catch {
-        return { token: null, src: null, reason: "wait-timeout", host: list[0] };
-      }
-      return { token: null, src: null, reason: "wait-timeout", host: list[0] };
-    }
+  // CONTRACT C0: creds answers the open/closed question. The lockfile is consulted
+  // ONLY when there is no credsApi to ask — a published `f` hands
+  // ctx = {fVersion, ucks, self} with no credsApi, which is the one case where a
+  // raw read is the only interface there is. Peeking first is the split-brain this
+  // file used to carry: `state` was null under a permanent unlock (no usable ttl),
+  // `!state` short-circuited to `reason: "locked"`, and the credsApi branch below
+  // was unreachable — so `f mqtt` said "creds are locked" beside a `f creds status`
+  // that said "unlocked".
+  const peeked = !credsApi;
+  const state = peeked ? credsUnlocked() : null;
+  if (peeked && !state) {
     return { token: null, src: null, reason: "locked", host: list[0] };
   }
 
@@ -137,9 +146,40 @@ export async function resolveCred({ names, flagToken, envVars = {}, credsApi, wa
     return { token: null, src: null, reason: "unset", host: list[0] };
   }
 
-  // Fallback: local-only socket read.
+  // No `resolve`, but creds is still the authority on open vs locked (C0): use its
+  // ladder of narrower verbs rather than trusting the lockfile. `--wait` is only
+  // honoured here, because without credsApi there is nothing to wait on.
+  if (credsApi && typeof credsApi.wait === "function" && waitMs) {
+    try {
+      for (const name of list) {
+        const v = await credsApi.wait(name, { timeout: waitMs });
+        if (v != null && v !== "") return { token: v, src: `creds:${name} (waited)` };
+      }
+    } catch {
+      return { token: null, src: null, reason: "wait-timeout", host: list[0] };
+    }
+    return { token: null, src: null, reason: "wait-timeout", host: list[0] };
+  }
+  if (credsApi && typeof credsApi.get === "function") {
+    for (const name of list) {
+      try {
+        const v = await withTimeout(credsApi.get(name), timeoutMs, `creds get '${name}'`);
+        if (v != null && v !== "") return { token: v, src: `creds:${name}` };
+      } catch (e) {
+        if (classifyCredsError(e) === "locked") return { token: null, src: null, reason: "locked", host: name };
+        if (classifyCredsError(e) === "error") {
+          return { token: null, src: null, reason: "provider", host: name, detail: e?.message ?? String(e) };
+        }
+        /* plain miss: next candidate */
+      }
+    }
+    return { token: null, src: null, reason: "unset", host: list[0] };
+  }
+
+  // Fallback: local-only socket read. Reached only with no credsApi at all, so
+  // `state` here came from the lockfile and the open/closed verdict was already made.
   for (const name of list) {
-    const v = await rawSocketGet(name, state.socket);
+    const v = await rawSocketGet(name, state?.socket);
     if (v != null && v !== "") return { token: v, src: `creds:${name} (local only)`, localOnly: true };
   }
   return { token: null, src: null, reason: "unset", host: list[0], localOnly: true };
