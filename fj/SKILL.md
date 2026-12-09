@@ -79,7 +79,12 @@ Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pi
   while `f creds status` beside it said `unlocked (permanent)`. If those two
   commands ever disagree again, the bug is that something reads the lockfile
   again; grep for `.creds-daemon` and delete it, do not add a second reader.
-  Interface + rules: `creds/CONTRACT.md` §6.1 (C0).
+  This rule (C0) has no spec document: it is enforced by tests, so cite those.
+  `gh/test/creds-permanent-unlock.test.mjs` › `"resolveCreds ORDER: the lockfile
+  is not read when a credsApi exists"` asserts the ordering mechanically — it
+  locates `resolveCreds()` in `gh/index.js` and fails when
+  `credsUnlocked()` is reachable before `credsApi.resolveCred`. Run it with
+  `node --test gh/test/`.
 - A permanently unlocked store **restarts its own daemon** after a reboot or OOM
   kill. `f fj` triggers that the same way `f creds ls` does, so a fresh boot needs
   no human. It never prompts: a store with no permanent unlock reports `locked`.
