@@ -32,7 +32,7 @@ const F = path.join(process.env.HOME ?? "", ".f");
 /**
  * Unlocked-and-has-time-left state, from the lockfile. FALLBACK ONLY.
  *
- * CONTRACT C0 (see the creds uck README): ask creds, do not peek. A permanent unlock
+ * CONTRACT C0: ask creds, do not peek. A permanent unlock
  * (`f creds unlock --permanent`) writes no usable `ttl`, so the ttl arithmetic is
  * NaN, this returns null, and a caller that treats null as "locked" disagrees with
  * `f creds status`. `permanent`/ttl-less is OPEN; and when a credsApi exists this

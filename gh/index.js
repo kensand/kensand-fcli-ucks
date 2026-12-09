@@ -210,7 +210,7 @@ function daemonCall(req, socketPath, timeoutMs = DAEMON_TIMEOUT_MS) {
  * `f creds unlock --permanent` (the key-file path) leaves `.creds-daemon` with
  * `permanent:true` and NO usable `ttl`, so the `start + ttl*1000` arithmetic below
  * evaluates to NaN, the comparison is false, and this returns null for a store that
- * is genuinely open. That is CONTRACT C0 (see the creds uck README): a uck must ASK creds
+ * is genuinely open. That is CONTRACT C0: a uck must ASK creds
  * whether the store is open, never infer it here. `f ssh` carried exactly this bug
  * and fixed it by asking (see ssh/index.js `storeOpen`).
  */
