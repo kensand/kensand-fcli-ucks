@@ -67,7 +67,7 @@ export function credsUnlocked() {
  * that kept the event loop alive forever. Every terminal path now destroys the socket
  * and clears the timer (mirrors core creds `setTimeout(...).unref()`).
  */
-function rawSocketGet(name, socketPath, timeoutMs = Number(process.env.F_CREDS_TIMEOUT_MS || 5000)) {
+export function rawSocketGet(name, socketPath, timeoutMs = Number(process.env.F_CREDS_TIMEOUT_MS || 5000)) {
   return new Promise((resolve) => {
     let buf = "", settled = false;
     let client;
@@ -156,6 +156,7 @@ export async function resolveCred({ names, flagToken, envVars = {}, credsApi, wa
         if (classifyCredsError(e) === "error") {
           providerError = { host: name, detail: e?.message ?? String(e) };
         }
+        if (classifyCredsError(e) === "locked") return { token: null, src: null, reason: "locked", host: name };
         /* try the next candidate name */
       }
     }
@@ -194,11 +195,13 @@ export async function resolveCred({ names, flagToken, envVars = {}, credsApi, wa
     return { token: null, src: null, reason: "unset", host: list[0] };
   }
 
-  // Fallback: local-only socket read. Reached only with no credsApi at all, so
-  // `state` here came from the lockfile and the open/closed verdict was already made.
+  // Fallback: local-only socket read. Reached only with no credsApi at all.
+  // A provider-backed cred lives under `mirror:<name>`, so a bare read misses it.
   for (const name of list) {
-    const v = await rawSocketGet(name, state?.socket);
-    if (v != null && v !== "") return { token: v, src: `creds:${name} (local only)`, localOnly: true };
+    for (const key of [name, `mirror:${name}`]) {
+      const v = await rawSocketGet(key, state?.socket);
+      if (v != null && v !== "") return { token: v, src: `creds:${name} (local only)`, localOnly: true };
+    }
   }
   return { token: null, src: null, reason: "unset", host: list[0], localOnly: true };
 }
@@ -252,4 +255,4 @@ export function credHint(res, { credName, envName } = {}) {
   }
 }
 
-export default { resolveCred, credsUnlocked, hostFromUrl, credNamesFor, credHint };
+export default { resolveCred, credsUnlocked, rawSocketGet, hostFromUrl, credNamesFor, credHint };

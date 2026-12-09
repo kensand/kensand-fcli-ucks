@@ -58,7 +58,7 @@ never mistaken for "every flag of this uck works".
 2. **A flag can be silently ignored — which is worse than silence, because the output
    looks fine.** f hands a uck `run(rest, args, ctx)` where
    `args = uck.argv?.(rest) ?? { _: rest }`. Unless the uck declares an `argv:` hook
-   (CONTRACT §2.3 — no uck in either bucket does), **`args` is just `{ _: rawArgv }`**:
+   (no uck in either bucket does), **`args` is just `{ _: rawArgv }`**:
    `--json` is a token in `args._`, and `args.json` is `undefined` forever. Such a uck
    answers the *default* question and exits 0. `f doctor --all` flags this class as `FAIL`.
    Correct shapes: tokenise the raw argv (`parseTokens`/`parseArgv`, or compare
@@ -146,9 +146,12 @@ existed: its fallback was a hand-rolled `daemonCall({ op: "get", name })` on the
 because mirror-only is the normal shape of a vault cred and a gate that exits 1 on a
 healthy box teaches everyone to ignore the exit code.
 
-Consumer rule: ask creds' own `resolveCred` first (CONTRACT §6.1), and if you must read the
-socket, read **both** `name` and `mirror:name`. `gh`, `ssh` and `ha` are verified
-mirror-aware. A single miss is weak evidence, not proof of absence.
+Consumer rule (C0 — ask, don't peek): creds answers the open/closed question, and if
+you must read the socket, read **both** `name` and `mirror:name`. `gh`, `ssh`, `ha` and
+`mqtt` are verified mirror-aware. A single miss is weak evidence, not proof of absence.
+There is no spec document for C0; it is enforced by tests —
+`gh/test/creds-permanent-unlock.test.mjs`, `ha/test/creds-and-socket.test.mjs`,
+`mqtt/test/credsresolve.test.mjs`. Run them with `node test/run-all.mjs`.
 
 ## Patrol channels (`patrol-channels`)
 
