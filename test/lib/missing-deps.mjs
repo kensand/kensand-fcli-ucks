@@ -503,6 +503,22 @@ export function tryInstall({ uckDir, timeoutMs = 240000 }) {
  * one, either of which means the runner cannot account for what ran. Callers treat
  * null as a FAILURE, never as zero tests passed.
  */
+/**
+ * Parse Node's TAP output far enough to know what really ran.
+ *
+ * Why parse at all: a per-file "ok" line is not acceptance for a runner that can
+ * also go quiet. fj's runner tried to enforce that with /^# tests \d+/m and
+ * silently FAILED TO, measured: Node's spec reporter prints `# tests 3` WITH A
+ * SPACE, so the intended check ("this suite accounted for its tests") matched a
+ * shape it never meant to match, and a hypothetical `# tests3` would satisfy it
+ * too. The fix is not to forbid the space — that is the format Node actually
+ * emits — it is to accept a count only from a real summary line and to require
+ * exactly one summary per suite.
+ *
+ * Returns null when the suite printed no test-count summary at all, or more than
+ * one, either of which means the runner cannot account for what ran. Callers treat
+ * null as a FAILURE, never as zero tests passed.
+ */
 export function parseTap(text) {
   // Node's test-reporter=tap summary block: `# tests 7`, `# pass 5`, …
   const summary = (key) => text.match(new RegExp(`^#\\s+${key}\\s+(\\d+)$`, "gm")) ?? [];
@@ -524,4 +540,56 @@ export function parseTap(text) {
     todo: num("todo") ?? 0,
     cancelled: num("cancelled") ?? 0,
   };
+}
+
+/**
+ * A suite-level tally a hand-rolled runner prints for itself.
+ *
+ * Node runs each test FILE in a child process, so a file that counts its own
+ * "rungs" and reports `# 11 passed, 0 failed, 54 skipped of 65` is invisible to the
+ * outer TAP: measured, the outer block said `# tests 1 / # skipped 0` for exactly
+ * that file. Exit 0 there would be a false green, because 54 checks never ran.
+ *
+ * Deliberately a DELIMITED marker rather than a grep-able sentence. This repo has been
+ * burned twice by a loose pattern matching prose in a comment (fj's /^# tests \d+/,
+ * and an indexOf ordering check satisfied by a comment), so the contract is a token
+ * only this file emits, parsed by splitting fields — not a regex over arbitrary output.
+ * A suite opts in by printing formatRungTally(); nothing here guesses.
+ *
+ * Two things about its spelling are measured, not stylistic:
+ *   - It must NOT start with "#". A test file's own stdout is re-emitted through Node's
+ *     TAP reporter, which ESCAPES a leading hash: printing `##FCLI_RUNGS …` appeared in
+ *     the parent's output as `# \#\#FCLI_RUNGS …` and a prefix test silently missed it.
+ *     A bare `FCLI_RUNGS` was chosen so the token is identical escaped or not.
+ *   - A line containing it may not contain a leading "#", because parseTap() requires
+ *     exactly one `# tests N` summary and would return null (=> UNRUNNABLE) otherwise.
+ *     That makes the token safe to print from inside a TAP suite, verified by the
+ *     positive control in test/incomplete-suite.test.mjs.
+ */
+export const RUNG_TALLY_TOKEN = "FCLI_RUNGS";
+
+/** The one line a suite with internal rungs must print as its last word. */
+export function formatRungTally({ pass, fail, skipped }) {
+  return `${RUNG_TALLY_TOKEN} passed=${pass} failed=${fail} skipped=${skipped}\n`;
+}
+
+/**
+ * Read that marker. Returns null when the suite did not emit one (the normal case:
+ * most suites have no internal rungs). Malformed or duplicated markers return an
+ * `invalid` shape, so a suite cannot escape the check by printing the line twice or
+ * half of it.
+ */
+export function parseRungTally(text) {
+  const lines = text.split("\n").filter((l) => l.includes(RUNG_TALLY_TOKEN));
+  if (!lines.length) return null;
+  if (lines.length !== 1) return { invalid: `emitted ${lines.length} ${RUNG_TALLY_TOKEN} lines; exactly one is allowed` };
+  const fields = {};
+  for (const part of lines[0].slice(lines[0].indexOf(RUNG_TALLY_TOKEN) + RUNG_TALLY_TOKEN.length).trim().split(/\s+/)) {
+    const [k, v] = part.split("=");
+    fields[k] = v;
+  }
+  const nums = ["passed", "failed", "skipped"].map((k) => (/^\d+$/.test(fields[k] ?? "") ? Number(fields[k]) : null));
+  if (nums.some((n) => n === null)) return { invalid: `unparseable ${RUNG_TALLY_TOKEN} line: ${lines[0]}` };
+  const [passed, failed, skipped] = nums;
+  return { passed, failed, skipped, incomplete: skipped > 0, ok: failed === 0 && skipped === 0 };
 }

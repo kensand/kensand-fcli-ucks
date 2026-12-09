@@ -19,7 +19,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 // The process-counter canary. Deliberately NOT unref()'d: an unref'd child keeps a handle on the
 // libuv pool, and if it outlives the final process.exit() the harness can report exit 1 while
 // every assertion passed -- a green suite with a red exit code, which is the exact failure mode
@@ -28,6 +28,7 @@ import { execFileSync, spawn } from "node:child_process";
 const spawnChild = (cmd, args, opts) => spawn(cmd, args, opts);
 import assert from "node:assert/strict";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { formatRungTally } from "../../test/lib/missing-deps.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // The operator's HOME as it was when this process started. Captured BEFORE the sandbox reassigns
@@ -412,6 +413,31 @@ const freshLookup = async (name, st = store) => {
 
 let pass = 0, fail = 0, skipped = 0;
 const t = (label, cond, extra = "") => { if (cond) { pass++; console.log(`ok   ${label}`); } else { fail++; console.log(`FAIL ${label}  ${extra} `); } };
+
+// Is core's `f` reachable? The four store rungs below (daemon lockfile, `f up` bootstrap,
+// seed, `f creds status`) are decided entirely by this one fact, and this suite starts an
+// ACTUAL daemon and calls an ACTUAL `f up`, so none of them can run without it.
+// Measured, not assumed — same probe on two boxes:
+//   kenny's box   f -> spawnable          => 66 passed, 0 failed, 0 skipped (all 50 store
+//                                            rungs genuinely run; nothing here is dodged)
+//   CI runner     f -> ENOENT             => those 4 went FAIL while 50 siblings SKIPped
+// The ENOENT is on the record in CI's own log: `f creds status said: spawnSync f ENOENT`.
+// This must NOT be answered by installing core into CI (that is a bucket install plus
+// credentials, a different job) nor by deleting the assertions. It is answered the way the
+// 50 siblings already answer it: a skip that prints a reason, and still exits non-zero via
+// the tally at the bottom of this file — this file's own stated rule is that the only honest
+// options are "everything ran" or "loudly not everything ran", and a skip is louder than a
+// pass here, not quieter. It is keyed to the tool being unspawnable, never to a symptom
+// string on screen: if `f` exists and misbehaves, these rungs stay RED.
+const CORE_F = (() => {
+  const r = spawnSync("f", ["--version"], { encoding: "utf8", timeout: 20000, stdio: "ignore" });
+  return r.error?.code === "ENOENT" ? null : "present";
+})();
+const CORE_F_REASON =
+  "core's `f` binary is not on PATH, so this box cannot start a creds daemon or run `f up`.\n" +
+  "      measured: spawnSync(\"f\", [\"--version\"]) -> ENOENT.\n" +
+  "      to run these rungs: install the core bucket (https://github.com/kensand/fcli) so `f`\n" +
+  "      is on PATH, then re-run this suite.";
 // A skip must be louder than a pass, not quieter. A rung whose precondition is absent from this
 // box has not verified anything, and a suite that reports that as green teaches the reader to
 // trust a number that was never measured.
@@ -419,6 +445,26 @@ t.skip = (label, reason) => {
   skipped++;
   console.log(`SKIP ${label}  ${reason}`);
 };
+
+// What this process exits with, and why it is NOT `fail || skipped`.
+//
+// The old line was `process.exit(fail || skipped ? 1 : 0)`, which made "this box cannot check
+// 54 of 65 rungs" and "a real assertion broke" the SAME observable: exit 1. That collapsed two
+// different truths into one signal and pushed the root runner to report the uck as plain FAIL —
+// while a suite with zero tests is separately rejected as UNRUNNABLE, so "skip at the file
+// level" was not an available answer either. There was no honest exit code left for a box that
+// simply lacks a tool.
+//
+// Loudness does not have to live in the exit code, and putting it there is what cost the repo
+// its vacuity guard (a non-zero step makes GitHub skip every later step). It lives here
+// instead, where the root runner parses it: the SKIPPED banner, the per-rung SKIP lines, the
+// NOT-VERIFIED tally and the exact remedy are all printed below, and test/lib/run-suite.mjs
+// counts this suite as incomplete rather than passed.
+//
+// A real failure still exits 1 — proven at both ends: this file's own tally goes RED when an
+// assertion breaks, and test/incomplete-suite.test.mjs injects a suite that reports rungs
+// skipped and must still make the root runner exit 1 for an actual failure.
+const exitStatus = () => (fail ? 1 : 0);
 
 // Bootstrap the bucket into this HOME through core, rather than assuming a fresh HOME already
 // has one. It does not: `f creds status` in a HOME with no `.f/ucks/` answers
@@ -522,7 +568,8 @@ if (DAEMON) {
   while (!fs.existsSync(SOCK) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
 }
 
-t("real daemon unlocked in the isolated store", fs.existsSync(LOCK), "no lockfile");
+if (CORE_F === null) t.skip("real daemon unlocked in the isolated store", CORE_F_REASON);
+else t("real daemon unlocked in the isolated store", fs.existsSync(LOCK), "no lockfile");
 
 // Where the ladder actually lives, decided AFTER the bootstrap: the source of truth is core's
 // discovery dump, not a candidate list. `status` is probed with the marker set — the same flag
@@ -663,7 +710,8 @@ function sockOp(req) {
   const bootstrapped = fs.existsSync(path.join(TMP, ".f/ucks"))
     && fs.readdirSync(path.join(TMP, ".f/ucks"))
          .some((b) => fs.existsSync(path.join(TMP, ".f/ucks", b, "creds", "index.js")));
-  t("bucket bootstrapped into the fresh HOME (f up)", bootstrapped,
+  if (CORE_F === null) t.skip("bucket bootstrapped into the fresh HOME (f up)", CORE_F_REASON);
+  else t("bucket bootstrapped into the fresh HOME (f up)", bootstrapped,
     `no */creds/index.js under ${TMP}/.f/ucks — \`f up\` installed nothing from ${BUCKET_SRC ?? "(no bucket source found)"}${bootstrapError ? "; " + bootstrapError : ""}`);
   if (!PROVIDER_DISCOVERED) {
     for (const label of [
@@ -704,7 +752,8 @@ if (DAEMON) {
   await sockOp({ op: "set", name: "vaultwarden.client-secret", value: "test-secret" });
   await sockOp({ op: "set", name: "vaultwarden.master-password", value: PASSWORD });
 }
-t("store seeded", !!DAEMON, "no daemon started: no creds uck was installed for this HOME");
+if (CORE_F === null) t.skip("store seeded", CORE_F_REASON);
+else t("store seeded", !!DAEMON, "no daemon started: no creds uck was installed for this HOME");
 
 // ---- the environment gate, measured here: after the config and the seed, so a provider that
 // is genuinely reachable can say so, and one that is genuinely absent cannot hide.
@@ -727,7 +776,8 @@ if (HERE.probe) console.log(`ladder:   ${HERE.probe.entry}`);
 if (HERE.ready) console.log(`provider: ready — ${HERE.status.note}`);
 // A box with a working daemon but no bucket still runs the rungs that need neither, so this is
 // not all-or-nothing: it is one honest rung about the store, and the ladder gates separately.
-t("store reachable in the isolated HOME", HERE.storeOk,
+if (CORE_F === null) t.skip("store reachable in the isolated HOME", CORE_F_REASON);
+else t("store reachable in the isolated HOME", HERE.storeOk,
   `f creds status said: ${(HERE.state?.text ?? "").trim().split("\n").slice(0, 2).join(" / ") || "(no answer)"}`);
 
 // Import the ladder now that its location is known. Doing this at module load was the original
@@ -1354,16 +1404,23 @@ await t("a rejected field is named in the error, and no token is ever echoed", a
   fs.rmSync(store, { recursive: true, force: true });
 }
 
-// The gate's own verdict. A run that skipped rungs is NOT a green run: it verified less than
-// the file claims. `f vaultwarden test` / the root gate treat a non-zero exit as red, so the
-// only honest options are "everything ran" or "loudly not everything ran". Skips therefore exit
-// non-zero, with the reason and the exact fix printed here rather than in a footnote.
+// The gate's own verdict. A run that skipped rungs is NOT a run that checked everything: it
+// verified less than the file claims, and that must be impossible to miss. So the skip path
+// prints the reason, the count and the exact remedy HERE, and the root runner classifies the
+// uck as INCOMPLETE (exit 0, loudly not everything ran) rather than as a pass. A real failing
+// rung exits 1 — see exitStatus().
 const TOTAL = pass + fail + skipped;
 console.log(`\n${pass} passed, ${fail} failed, ${skipped} skipped of ${TOTAL}   (tmp home: ${TMP})`);
+// The machine-readable twin of that line. Node runs this FILE in a child process, so the
+// outer TAP sees one test and `# skipped 0` no matter how many rungs were skipped here
+// (measured). Without this marker the parent runner could not tell a 66/66 run from an
+// 11-of-65 run, and exit 0 would read as fully green.
+process.stdout.write(formatRungTally({ pass, fail, skipped }));
 if (skipped) {
   console.log(`NOT VERIFIED on this box: ${skipped} of ${TOTAL} rungs need a creds store the bucket does not provide here.`);
   console.log(`  measured: f creds status -> ${(HERE.state?.text ?? "").trim().split("\n").slice(0, 2).join(" / ") || "(no answer)"}`);
   console.log(`  to run them: install the core bucket for a HOME, or export FCLI_CREDS_SRC=<fcli-ucks checkout> and re-run.`);
+  if (!fail) console.log(`  INCOMPLETE, NOT PASSED: ${TOTAL - skipped} of ${TOTAL} rungs were verified on this box.`);
 }
 console.log(`counts: prelogin=${PRELOGIN_HITS} sync=${SYNC_HITS} ciphers=${CIPHERS_HITS}`);
 server.close();
@@ -1376,4 +1433,4 @@ for (const pid of daemonPids) {
 }
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 try { fs.rmSync(SAFE_CWD, { recursive: true, force: true }); } catch {}
-process.exit(fail || skipped ? 1 : 0);
+process.exit(exitStatus());

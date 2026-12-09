@@ -60,7 +60,11 @@ function uckWithoutDeps(tag) {
   mkdirSync(dst, { recursive: true });
   cpSync(path.join(UCK, "index.js"), path.join(dst, "index.js"));
   cpSync(path.join(UCK, "package.json"), path.join(dst, "package.json"));
+  // Asserted at dst, not at dir: Node walks <dst>/node_modules then <dir>/node_modules,
+  // so a stub placed only in dir would make "this uck has no deps" false. The broken-
+  // install test below writes its stub at dst for exactly that reason.
   assert.ok(!existsSync(path.join(dst, "node_modules")), `fixture must have no node_modules: ${dst}`);
+  assert.ok(!existsSync(path.join(dir, "node_modules")), `parent dir must have no node_modules either: ${dir}`);
   return { dir, dst };
 }
 
@@ -135,6 +139,19 @@ test("an install that is PRESENT BUT BROKEN is not blamed on a missing dependenc
         main: "./dist/definitely-not-here.js",
         exports: { ".": { import: "./dist/definitely-not-here.js" } },
       }),
+    );
+    // The premise of THIS test, asserted rather than assumed. The stub is installed
+    // beside dst/index.js (so it is the tree Node actually walks) and its package.json
+    // points at a file that does not exist. Without the two checks below this fixture
+    // could silently degrade into "no node_modules at all" — which is test 1's state,
+    // not this one — and the test would still pass while proving nothing about a
+    // partial install. Measured on the previous version of this file: the stub was
+    // written at dir/node_modules while index.js sat in dir/gh/, so nothing resolved
+    // from it and the suite only ever exercised the fully-absent path.
+    assert.ok(existsSync(path.join(stub, "package.json")), "broken stub must be ON DISK");
+    assert.ok(
+      !existsSync(path.join(stub, "dist", "definitely-not-here.js")),
+      "the file its package.json points at must genuinely be absent, or this is not a broken install",
     );
 
     const r = await runUck(dst, ["whoami"]);

@@ -162,6 +162,18 @@ function verdictFrom(uck, res) {
       fix: `make ${uck}/test/run-all.mjs print "N of M suites ran" and "P/T tests passed" (test/lib/run-suite.mjs does)`,
     };
   }
+  // Exit 0 with skipped rungs is "loudly not everything ran", not a pass. It gets its own
+  // status so PASS= cannot be read as "fully verified" while it still does not fail the run:
+  // a genuine red is FAIL above, and a box that merely lacks a tool is reported, not hidden.
+  const incomplete = res.out.match(/(\d+) suite\(s\) INCOMPLETE/)?.[1];
+  if (incomplete) {
+    return {
+      status: "INCOMPLETE",
+      note: `${incomplete} suite(s) ran but skipped rungs (reason printed above); ${counts[1]}/${counts[2]} tests passed`,
+      summary: res.out.match(/^(?:ran suites had no failures|.*suites FAILED).*$/m)?.[0] ?? "",
+      fix: `give this box the missing tool/credential, then re-run: node --test ${path.join(uck, "test", "run-all.mjs")}`,
+    };
+  }
   const note = [
     `${ranSuites[1]}/${ranSuites[2]} suites`,
     `${counts[1]}/${counts[2]} tests`,
@@ -169,7 +181,12 @@ function verdictFrom(uck, res) {
   ]
     .filter(Boolean)
     .join(", ");
-  return { status: "PASS", note, summary: res.out.match(/^(?:all ran suites passed|.*suites FAILED).*$/m)?.[0] ?? "" };
+  // The wording widened when INCOMPLETE landed: a suite with no failures but skipped
+  // rungs no longer says "all ran suites passed", and a summary line that silently came
+  // back empty made the row unreadable (this repo has already been bitten by a regex that
+  // quietly matched nothing, so match both verdict phrasings explicitly).
+  const summary = res.out.match(/^(?:all ran suites passed|ran suites had no failures|.*suites FAILED).*$/m)?.[0] ?? "";
+  return { status: "PASS", note, summary };
 }
 
 function main() {
@@ -214,7 +231,7 @@ function main() {
   // The summary kenny asked for: which suites ACTUALLY ran, in one table, last
   // thing on screen. Counts are printed even when zero, because "0" is the
   // answer to "did anything run?" and an omitted row is how that gets missed.
-  const order = ["PASS", "SKIPPED", "MISSING", "FAIL", "UNRUNNABLE", "TIMEOUT", "NO-TESTS"];
+  const order = ["PASS", "SKIPPED", "INCOMPLETE", "MISSING", "FAIL", "UNRUNNABLE", "TIMEOUT", "NO-TESTS"];
   process.stdout.write(`\n${"=".repeat(72)}\nPER-UCK SUMMARY  (${rows.length} uck(s) considered)\n${"=".repeat(72)}\n`);
   for (const r of rows) {
     process.stdout.write(`  ${r.status.padEnd(11)} ${String(r.uck).padEnd(12)} ${r.note ?? ""}\n`);
@@ -232,12 +249,13 @@ function main() {
 
   const ran = tally.PASS ?? 0;
   const skipped = tally.SKIPPED ?? 0;
+  const incomplete = tally.INCOMPLETE ?? 0;
   const blockers = order
-    .filter((s) => !["PASS", "SKIPPED", "NO-TESTS"].includes(s))
+    .filter((s) => !["PASS", "SKIPPED", "NO-TESTS", "INCOMPLETE"].includes(s))
     .reduce((n, s) => n + (tally[s] ?? 0), 0);
 
   process.stdout.write(
-    `\nsuites that ACTUALLY RAN: ${ran}${skipped ? `; skipped with a printed reason: ${skipped}` : ""}; blocking: ${blockers}\n`,
+    `\nsuites that ACTUALLY RAN: ${ran}${skipped ? `; skipped with a printed reason: ${skipped}` : ""}${incomplete ? `; ran but INCOMPLETE (skipped rungs): ${incomplete}` : ""}; blocking: ${blockers}\n`,
   );
 
   // NO-TESTS is reported but does not fail the run: ten of these ucks are
@@ -245,6 +263,15 @@ function main() {
   // step). Making that RED would turn the run red for a state that predates this
   // change and is not a missing dependency. UNRUNNABLE is different — those files
   // exist and are silently ignored, which is a lie, so it blocks.
+  //
+  // INCOMPLETE sits with NO-TESTS/SKIPPED (reported, not blocking) and NOT with FAIL:
+  // it means real tests ran and passed and the rest needs a tool this box does not
+  // have. It is spelled out in the table and in the line above so a green run can never
+  // be read as "everything was verified". A real assertion failure is FAIL, which does
+  // block — test/incomplete-suite.test.mjs asserts both halves of that distinction.
+  // Being non-blocking is NOT the same as being quiet, and it is the non-blocking-but-
+  // loud property that matters here: making it block would put it back in the exit code,
+  // which is what made GitHub skip the vacuity guard that this whole PR exists to run.
   process.exit(blockers ? 1 : 0);
 }
 

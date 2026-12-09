@@ -110,16 +110,38 @@ jobs:
       - name: test suites (per-uck, with a loud missing-dep report)
         run: node test/run-all.mjs
 
-      # The guard's guard. If the step above ever runs zero suites it is decoration, so
-      # require it to have reported at least one suite that ACTUALLY RAN, by name.
+      # The guard's guard: if the step above ran zero suites it is decoration, so require
+      # it to have reported at least one suite that ACTUALLY RAN, by name.
+      #
+      # `if: always()` is the fix for the bug this step shipped with, and it is the reason
+      # this PR was not trustworthy. GitHub skips every step after the first failure, so on
+      # the run where step 7 went RED this step reported `skipped` — meaning the guard that
+      # exists to prove the test step meant something never executed on the one occasion it
+      # was needed. A vacuity check that only runs when nothing is wrong cannot detect the
+      # thing it was written for, which is the same class of failure as exit 0 over an
+      # uninstalled dependency. It must therefore run unconditionally, and it must be able
+      # to say "I did not run" out loud: see the explicit `status: skipped` below.
       - name: the test step proved something
+        if: always()
         run: |
-          node test/run-all.mjs --quiet > /tmp/tests.txt 2>&1 || true
+          node test/run-all.mjs --quiet > /tmp/tests.txt 2>&1
+          rc=$?
           cat /tmp/tests.txt
+          echo "---- root runner exit status: $rc"
+          # The status is captured, not swallowed. `|| true` here would erase the
+          # difference between "the runner refused to start" and "the runner ran suites",
+          # and this step's whole job is to tell those apart.
+          test "$rc" -eq 0 || { echo "the root runner exited $rc: a suite is RED, fix it (see step 'test suites')"; exit 1; }
           # "suites that ACTUALLY RAN: N" is the line the whole change exists to print.
           ran=$(sed -n 's/.*suites that ACTUALLY RAN: \([0-9]\+\).*/\1/p' /tmp/tests.txt)
           test -n "$ran" || { echo "the root runner printed no 'suites that ACTUALLY RAN' line"; exit 1; }
           test "$ran" -ge 1 || { echo "zero suites ran: the test step is vacuous"; exit 1; }
+          # INCOMPLETE is reported rather than blocking, so say on the record what a green
+          # run here did NOT check; otherwise this step certifies more than it measured.
+          inc=$(sed -n 's/.*ran but INCOMPLETE (skipped rungs): \([0-9]\+\).*/\1/p' /tmp/tests.txt)
+          if [ -n "$inc" ] && [ "$inc" -ge 1 ]; then
+            echo "NOTE: $inc uck(s) ran but skipped rungs this box cannot check — green here does NOT mean fully verified"
+          fi
           echo "confirmed: $ran uck suite(s) really executed"
 
       # Deps are gitignored here, so this is the only place a clean install is proven.

@@ -25,7 +25,7 @@
 import path from "node:path";
 import { spawnSync as spawnSyncDefault } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { RECURSION_WARNING, STATE, childTestEnv, formatPrecheck, formatSkip, parseTap, precheckDeps } from "./missing-deps.mjs";
+import { RECURSION_WARNING, STATE, childTestEnv, formatPrecheck, formatSkip, parseRungTally, parseTap, precheckDeps } from "./missing-deps.mjs";
 import { testFilesFor } from "./ucks.mjs";
 
 /**
@@ -123,6 +123,10 @@ export function runSuiteMain(cfg) {
   let failed = 0;
   let ran = 0;
   const skippedSuites = [];
+  // Suites that RAN but could not check part of themselves (a tool or credential this box
+  // does not have). Tracked apart from `failed` on purpose: "a real assertion broke" and
+  // "this box cannot verify that" are different truths and must never share one word.
+  let incompleteSuites = 0;
   // `offered` = tests the suite said it ran; `passed` = tests that actually passed.
   const counts = { offered: 0, passed: 0, skipped: 0, broken: 0 };
 
@@ -244,6 +248,25 @@ export function runSuiteMain(cfg) {
         failed++;
         process.stdout.write(`SUITE HAS FAILING TESTS: ${f} (${tap.fail} failed, ${tap.cancelled} cancelled)\n`);
       }
+      // A suite that ran real tests but could not check part of itself is NOT a pass.
+      // Two shapes mean that, and both are checked because the first is invisible to the
+      // outer TAP: (a) Node itself reported skipped tests, and (b) the file counted its
+      // own skipped "rungs" while Node reported one passing test with `# skipped 0`
+      // (measured for vaultwarden/e2e.test.mjs: 54 rungs skipped, outer TAP said 0).
+      // A real failure is `broken` above and stays RED; this path exits 0 so a red step
+      // upstream cannot silence every later step (the vacuity-guard lesson).
+      const rungs = parseRungTally(out);
+      if (rungs?.invalid) {
+        failed++;
+        process.stdout.write(`SUITE REPORTED A BAD RUNG TALLY: ${f} — ${rungs.invalid}\n`);
+      } else if (!broken && (tap.skipped || rungs?.incomplete)) {
+        incompleteSuites++;
+        const inner = rungs ? `, ${rungs.passed}/${rungs.passed + rungs.failed + rungs.skipped} rung(s) verified` : "";
+        process.stdout.write(
+          `SUITE INCOMPLETE: ${f} — ran its tests but skipped checks (tap skipped ${tap.skipped}${inner});\n` +
+            `      skip reasons are printed above. This is NOT a clean pass.\n`,
+        );
+      }
     }
   }
 
@@ -252,6 +275,7 @@ export function runSuiteMain(cfg) {
   //    checked" — the distinction kenny asked for.
   const bits = [`${ran} of ${suites.length} suites ran`];
   if (skippedSuites.length) bits.push(`${skippedSuites.length} SKIPPED (see reasons above; they ran zero tests)`);
+  if (incompleteSuites) bits.push(`${incompleteSuites} suite(s) INCOMPLETE (skipped rungs, reasons above)`);
   if (useTap && counts.offered) {
     // State the failures INLINE. "1 of 2 suites FAILED — 2 of 2 suites ran, 5/5 tests
     // passed" was measured output and reads as a false claim: the 5 that passed belong
@@ -266,7 +290,9 @@ export function runSuiteMain(cfg) {
   }
   const summary = failed
     ? `${failed} of ${suites.length} suites FAILED — ${bits.join(", ")}`
-    : `all ran suites passed — ${bits.join(", ")}`;
+    : incompleteSuites
+      ? `ran suites had no failures, but ${incompleteSuites} did not check everything — ${bits.join(", ")}`
+      : `all ran suites passed — ${bits.join(", ")}`;
   process.stdout.write(`\n${summary}\n`);
   if (failed) return 1;
   return 0;

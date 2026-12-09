@@ -48,6 +48,22 @@ async function octokitCtor() {
   if (_Octokit) return _Octokit;
   // Bare specifier resolves from this uck's own node_modules (f runs it in place).
   //
+  // THE ORDERING IS THE CONTRACT, NOT A DETAIL. This is the ONLY place the uck
+  // learns whether @octokit/rest is loadable, and run() calls it BEFORE needToken()
+  // (see the dispatch block at the bottom of this file). Measured on a clean clone
+  // with the old order (token first) and no `f` core on PATH, which is what the CI
+  // runner is:
+  //
+  //   f gh whoami -> exit 1  "f gh: creds are locked / unlock it: f creds unlock"
+  //
+  // That is a real refusal of a real gap, but it is a DIFFERENT gap, and it
+  // silenced the dependency message on every machine without an unlocked creds
+  // daemon — which includes CI, because CI's own vaultwarden suite measures
+  // `spawnSync f ENOENT` on that runner. A dependency guard that only speaks when
+  // the operator happens to have credentials is not a guard. So: client gap first,
+  // then credential gap. Same order fj already uses (`await sdk()` before
+  // `needToken(tok)` in fj/index.js actionsClient/cmdCall).
+  //
   // The lazy import is deliberate — `f gh --help` must not require a network install —
   // but it moved the failure from load time to here, and here it was invisible. Measured
   // before this block existed, with gh/node_modules absent:
@@ -113,8 +129,15 @@ function reportOctokitMissing(e) {
   process.exit(1);
 }
 async function client(token, baseUrl) {
+  // Load the client BEFORE demanding a token (see octokitCtor's note): a missing
+  // dependency must stay visible on a box with no credentials, and `token` may be
+  // null — octokit constructs fine unauthenticated, so the two gaps never mask
+  // each other and each gets its own accurate message. This is the single choke
+  // point for all eight API commands, which is why the token requirement lives
+  // here and not in the dispatch block.
   const Octokit = await octokitCtor();
-  return new Octokit({ auth: token, baseUrl });
+  needToken({ token });
+  return new Octokit({ auth: token ?? undefined, baseUrl });
 }
 
 // ---- config / creds (same pattern as ha/fj) ----
@@ -398,6 +421,11 @@ async function cmdSearch(rest, c) {
 }
 
 async function cmdInfo(c) {
+  // `info` used to read the rate limit with a possibly-null token and print
+  // authed_as "(unauthenticated)". That is no longer reachable: client() now
+  // requires a token, so a box with no token gets the honest "no token" refusal
+  // instead of a half-answer. Deliberate — an unauthenticated rate-limit dump is
+  // not what this command is for, and pretending otherwise would hide the gap.
   const ok = await client(c.token, c.base);
   let user = null;
   try { const { data } = await ok.users.getAuthenticated(); user = data.login; } catch { user = "(unauthenticated)"; }
@@ -454,18 +482,25 @@ export function register(_ctx) {
       const base = (c.base || DEFAULT_BASE).replace(/\/+$/, "");
 
       if (cmd === "ls") return cmdLs(rest.join(" "));
-      if (cmd === "whoami") return cmdWhoami({ token: needToken(c).token, base });
+      // `await client()` inside each command loads @octokit/rest first and reports a
+      // missing/incomplete install; needToken() runs only after the client loads, so
+      // the dependency gap can never be masked by a credential gap. Requiring the
+      // token here instead meant that on any box without an unlocked creds daemon —
+      // CI included — every command answered "creds are locked" and the loud
+      // install message was unreachable, which is the silent-gap failure mode this
+      // uck's tests exist to catch.
+      if (cmd === "whoami") return cmdWhoami({ token: c.token, base });
       if (cmd === "info") return cmdInfo({ token: c.token, base });
-      if (cmd === "repo") return cmdRepo(rest, { token: needToken(c).token, base });
-      if (cmd === "issue") return cmdIssue(rest, { token: needToken(c).token, base });
-      if (cmd === "pr") return cmdPr(rest, { token: needToken(c).token, base });
-      if (cmd === "release") return cmdRelease(rest, { token: needToken(c).token, base });
-      if (cmd === "search") return cmdSearch(rest, { token: needToken(c).token, base });
+      if (cmd === "repo") return cmdRepo(rest, { token: c.token, base });
+      if (cmd === "issue") return cmdIssue(rest, { token: c.token, base });
+      if (cmd === "pr") return cmdPr(rest, { token: c.token, base });
+      if (cmd === "release") return cmdRelease(rest, { token: c.token, base });
+      if (cmd === "search") return cmdSearch(rest, { token: c.token, base });
 
       const method = cmd.toUpperCase();
       if (/^(GET|POST|PUT|PATCH|DELETE|HEAD)$/.test(method)) {
         if (!rest[0]) err(`${method} requires a path`);
-        return cmdRaw(method, rest[0], rest[1], { token: needToken(c).token, base });
+        return cmdRaw(method, rest[0], rest[1], { token: c.token, base });
       }
       usage();
     },
