@@ -59,22 +59,40 @@ export function credsUnlocked() {
 }
 
 /** Raw daemon read over the socket — used when the creds uck is unavailable. */
-function rawSocketGet(name, socketPath) {
+/**
+ * Raw daemon read over the socket — used when the creds uck is unavailable.
+ *
+ * Bound and destroyed: this resolves `null` rather than rejecting, so before this
+ * fix a wedged daemon turned into a promise that never resolved AND a socket handle
+ * that kept the event loop alive forever. Every terminal path now destroys the socket
+ * and clears the timer (mirrors core creds `setTimeout(...).unref()`).
+ */
+function rawSocketGet(name, socketPath, timeoutMs = Number(process.env.F_CREDS_TIMEOUT_MS || 5000)) {
   return new Promise((resolve) => {
-    const client = net.connect(socketPath ?? path.join(F, ".creds.sock"), () => {
+    let buf = "", settled = false;
+    let client;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { client.destroy(); } catch { /* already gone */ }
+      resolve(value);
+    };
+    const timer = setTimeout(() => settle(null), timeoutMs);
+    timer.unref(); // the timer must never be what keeps the loop alive
+    client = net.connect(socketPath ?? path.join(F, ".creds.sock"), () => {
       client.write(JSON.stringify({ op: "get", name }));
     });
-    let buf = "";
     client.on("data", (c) => (buf += c));
     client.on("end", () => {
       try {
         const r = JSON.parse(buf);
-        resolve(r.ok ? (r.value ?? null) : null);
+        settle(r.ok ? (r.value ?? null) : null);
       } catch {
-        resolve(null);
+        settle(null);
       }
     });
-    client.on("error", () => resolve(null));
+    client.on("error", () => settle(null));
   });
 }
 

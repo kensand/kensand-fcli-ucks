@@ -82,13 +82,42 @@ function splitCred(v) {
   if (url && !/^https?:\/\//.test(url)) url = "http://" + url;
   return { url: url || null, token };
 }
-function daemonCall(req, socketPath) {
+/**
+ * Talk to the creds daemon over its unix socket, with a hard bound.
+ *
+ * This promise used to have NO timeout and NO destroy(). A socket that is neither
+ * closed nor unref'd is a handle that keeps the node event loop alive, so a caller
+ * that reached this path while the daemon was wedged (accepting connections but
+ * never answering) got a promise that settled neither way and a process that could
+ * never exit. That is how a `node --test` run of this uck sat for 80 minutes and had
+ * to be killed: the test itself had finished, the socket was still open.
+ *
+ * The fix mirrors core creds (`ucks/creds/index.js` caps its daemon wait with
+ * `setTimeout(...).unref()`): settle exactly once, on a timeout or a terminal
+ * socket event, and `destroy()` the socket on every one of those paths.
+ */
+const DAEMON_TIMEOUT_MS = Number(process.env.F_CREDS_TIMEOUT_MS || 5000);
+function daemonCall(req, socketPath, timeoutMs = DAEMON_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let buf = "";
-    const c = net.connect(socketPath, () => { c.write(JSON.stringify(req)); });
+    let buf = "", settled = false;
+    let c;
+    const settle = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { c.destroy(); } catch { /* already gone */ }
+      fn(arg);
+    };
+    const timer = setTimeout(() => settle(
+      reject, new Error(`creds daemon did not answer in ${timeoutMs}ms (${socketPath})`),
+    ), timeoutMs);
+    timer.unref(); // the timer must never be what keeps the loop alive
+    c = net.connect(socketPath, () => { c.write(JSON.stringify(req)); });
     c.on("data", (d) => (buf += d));
-    c.on("end", () => { try { resolve(JSON.parse(buf)); } catch { reject(new Error("bad daemon: " + buf)); } });
-    c.on("error", (e) => reject(e));
+    c.on("end", () => { try { settle(resolve, JSON.parse(buf)); } catch { settle(reject, new Error("bad daemon: " + buf)); } });
+    c.on("error", (e) => settle(reject, e));
+    // No "close" listener: `end` or `error` always settles first, and a second
+    // settle would be ignored anyway.
   });
 }
 /**

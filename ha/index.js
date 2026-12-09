@@ -121,15 +121,36 @@ function hostFromUrl(u) {
 }
 
 // ---- creds (same protocol as fj/pr ucks) ----
-function daemonCall(req, socketPath) {
+/**
+ * Talk to the creds daemon over its unix socket, with a hard bound.
+ *
+ * Same defect as `gh`/`mqtt`: no timeout and no destroy(), so a daemon that accepts
+ * the connection and never replies leaves the socket open, and an open socket is a
+ * handle that keeps the node event loop alive forever. Bounded and destroyed on every
+ * terminal path, mirroring core creds (`ucks/creds/index.js` `setTimeout(...).unref()`).
+ */
+const DAEMON_TIMEOUT_MS = Number(process.env.F_CREDS_TIMEOUT_MS || 5000);
+function daemonCall(req, socketPath, timeoutMs = DAEMON_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    let buf = "";
-    const client = net.connect(socketPath, () => { client.write(JSON.stringify(req)); });
+    let buf = "", settled = false;
+    let client;
+    const settle = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { client.destroy(); } catch { /* already gone */ }
+      fn(arg);
+    };
+    const timer = setTimeout(() => settle(
+      reject, new Error(`creds daemon did not answer in ${timeoutMs}ms (${socketPath})`),
+    ), timeoutMs);
+    timer.unref(); // the timer must never be what keeps the loop alive
+    client = net.connect(socketPath, () => { client.write(JSON.stringify(req)); });
     client.on("data", (d) => (buf += d));
     client.on("end", () => {
-      try { resolve(JSON.parse(buf)); } catch { reject(new Error("bad daemon response: " + buf)); }
+      try { settle(resolve, JSON.parse(buf)); } catch { settle(reject, new Error("bad daemon response: " + buf)); }
     });
-    client.on("error", (e) => reject(e));
+    client.on("error", (e) => settle(reject, e));
   });
 }
 
