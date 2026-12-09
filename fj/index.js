@@ -38,6 +38,76 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // ---- SDK (lazy; only imported when we actually make a call) ----
 let _sdk = null;
 let _clientMod = null;
+
+/**
+ * The install command for THIS uck's own deps.
+ *
+ * Prefer the path relative to the caller's cwd (nice when you are standing in or
+ * near the repo: `npm install --prefix fj`); fall back to the uck's absolute dir
+ * when that relative path would climb out of the tree (cwd /tmp gives
+ * `../../home/…/fj`, which is correct but reads like a bug). Either form is
+ * directly runnable, which is the only contract a remedy line has.
+ */
+function installHint() {
+  const rel = path.relative(process.cwd(), __dirname);
+  const useRel = rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return `npm install --prefix ${useRel ? rel : __dirname}`;
+}
+
+/**
+ * Explain a dependency failure instead of handing back Node's module path.
+ *
+ * Three measured failure modes this replaces, all from a tree with no installed
+ * dep (a bare `git clone` — f's own installer is `installDepsInTree()` in core,
+ * which only runs on `f <uck>`/`f up`, never on a manual clone):
+ *   (1) `f fj version` -> "f: Cannot find module
+ *       '<abs>/fj/node_modules/@llamaduck/forgejo-ts/dist/index.mjs'", exit 1.
+ *       A path is not an action: `npm install --prefix` cannot un-rename a file,
+ *       and nothing in that line says which package to get or for what.
+ *   (2) `node fj/index.js version` -> NO output, exit 0. The SDK error escaped
+ *       register().run() with no catcher, so the command silently did nothing
+ *       and reported success. Silent-zero is the worst answer a CLI can give.
+ *   (3) the test suite showed it 11 times over as 11 test failures.
+ *
+ * The two node wordings are not interchangeable and only one is "not installed".
+ * `Cannot find package 'X'` means the package is absent; `Cannot find module
+ * '<path>'` means the package resolved and something INSIDE it did not — an
+ * incomplete install. Core's install hook keys off `existsSync(<uck>/node_modules)`
+ * (store.ts:742), so a half-installed tree is left half-installed forever and
+ * reported as "unchanged": telling that user to run npm install would be a guess
+ * about a state core has already refused to repair. So the path form names the
+ * broken file and says inspect, the package form names the fix. (Same split as
+ * web-access/index.js's loader; keeping the two ucks on one convention.)
+ */
+function reportSdkMissing(e) {
+  const code = e && e.code;
+  if (code !== "ERR_MODULE_NOT_FOUND" && code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw e;
+  const msg = String((e && e.message) || "");
+  const asked =
+    msg.match(/Cannot find package\s+'([^']+)'/)?.[1] ??
+    msg.match(/Cannot find module\s+'([^']+)'/)?.[1];
+  const here = path.join(__dirname, "node_modules", "@llamaduck", "forgejo-ts");
+  const present = fs.existsSync(here);
+
+  process.stderr.write("f: cannot run this command without the Forgejo SDK\n");
+  if (!present) {
+    process.stderr.write("  '@llamaduck/forgejo-ts' is not installed for this uck\n");
+    process.stderr.write(`  ${installHint()}\n`);
+    process.stderr.write(
+      "  (deps are per-uck and untracked; a git clone never carries them.\n" +
+        "   f installs them itself on 'f <uck>' / 'f up' — this message means you are\n" +
+        "   running the uck from a clone that never went through that.)\n",
+    );
+  } else {
+    process.stderr.write(
+      `  this uck's install is incomplete: '${asked ?? "a file inside the SDK"}' is\n` +
+        `  not in the installed copy at ${here}\n` +
+        "  check the version pinned in package.json against what is on disk\n",
+    );
+  }
+  process.exit(1);
+}
+
 async function sdk() {
   if (_sdk) return _sdk;
   // Resolve relative to this uck's own dir (f runs it in place), so we always
@@ -45,8 +115,16 @@ async function sdk() {
   const here = (p) => path.join(__dirname, p);
   // The main entry exports the 491 endpoint fns. The client helpers live in a
   // subpath that isn't in package.json "exports", so load it by absolute file.
-  const sdkMod = await import(here("node_modules/@llamaduck/forgejo-ts/dist/index.mjs"));
-  const cm = await import(here("node_modules/@llamaduck/forgejo-ts/dist/client/index.mjs"));
+  // Lazy is deliberate (any call path needs it, load-time import would make
+  // `f fj --help` require a network install) but it moved the failure from
+  // load-time to here, which is why the report above lives on this call site.
+  let sdkMod, cm;
+  try {
+    sdkMod = await import(here("node_modules/@llamaduck/forgejo-ts/dist/index.mjs"));
+    cm = await import(here("node_modules/@llamaduck/forgejo-ts/dist/client/index.mjs"));
+  } catch (e) {
+    reportSdkMissing(e);
+  }
   _clientMod = cm;
   _sdk = sdkMod;
   return sdkMod;
@@ -709,8 +787,14 @@ async function buildPathMap() {
       const [, name, method, url] = m;
       if (!_pathMap.has(name)) _pathMap.set(name, { method: method.toUpperCase(), url });
     }
-  } catch {
-    // best-effort; map may be incomplete
+  } catch (e) {
+    // A missing dep is NOT best-effort: the swallow here turned an uninstalled
+    // uck into `f fj ls <query>` printing 491 bare names with no paths, and
+    // empty output for a query whose URL it could not read — indistinguishable
+    // from "this endpoint has no path". Only a read failure on a tree we have
+    // already established is installed stays silent (an EACCES mid-call should
+    // not kill an answer that is merely less precise).
+    if (!fs.existsSync(path.join(__dirname, "node_modules", "@llamaduck", "forgejo-ts"))) reportSdkMissing(e);
   }
   return _pathMap;
 }
@@ -1345,12 +1429,61 @@ function finish(res) {
 import { fileURLToPath as _f2p } from "node:url";
 const _here = path.dirname(_f2p(import.meta.url));
 
+/**
+ * Guard a direct `node fj/index.js …` while this uck's SDK is uninstalled.
+ *
+ * register() is the entry point and core strips the uck name before calling it
+ * (cli.ts: `const [name, ...rest] = argv`), so a bare `node <uck>/index.js <cmd>`
+ * was never a supported invocation and has no argv contract to honour. Measured
+ * before the fix it did something worse than being unsupported: it printed
+ * NOTHING and exited 0. A module body has no side effects, so there was no
+ * command to fail and no dispatch to reach sdk(); all a caller learned was
+ * "success", which is how a fresh clone looked like a working command.
+ *
+ * Why this is a refusal at load and not a "was I the entry point?" test: there is
+ * no reliable question to ask. `import.meta.main` is false under
+ * `node --input-type=module -e "import('./index.js')"` too — which is exactly how
+ * the tests and core's sibling-uck calls reach this file — and node:module exposes
+ * no isMainOrNamespace on Node 22-26 (measured: undefined both as a named and as
+ * a default export). A detector that guessed would refuse real register()
+ * imports, the worse of the two mistakes.
+ *
+ * So the rule is the narrower one asserted in test/missing-deps.test.mjs: this
+ * module never prints a success from its own body, and when its own dependency is
+ * absent it says so and names the install command. It is not a CLI and says so
+ * either way; with deps installed the import stays silent, which is what core and
+ * the test suites require. web-access needs no equivalent because its dependency
+ * is required to answer even `--help`, so its usage path refuses on its own.
+ *
+ * It runs inside run(), NOT at module load. Measured: a load-time guard broke
+ * CI's own register() contract step (.github/workflows/check.yml runs
+ * regcheck.mjs per uck on a clean checkout with node_modules gitignored, so
+ * importing index.js there is *supposed* to succeed) — a guard that fires during
+ * a dependency-free registration check fails CI for the wrong reason. Deferring
+ * to run() also fixes the shape a load-time refusal creates: register() would
+ * never return, so core would report "no register() export" and blame the uck's
+ * code rather than its missing install.
+ */
+function guardedBareEntry() {
+  if (fs.existsSync(path.join(__dirname, "node_modules", "@llamaduck", "forgejo-ts"))) return;
+  process.stderr.write(
+    "fj: this module is loaded by the f CLI; it has no command line of its own\n" +
+      "  and '@llamaduck/forgejo-ts' is not installed here, so it cannot answer anything\n" +
+      `  ${installHint()}\n` +
+      "  run it through f instead: f fj help\n",
+  );
+  process.exit(1);
+}
+
 export function register(_ctx) {
   return {
     name: "fj",
     skills: [{ name: "f-fj", path: path.join(_here, "SKILL.md") }],
     desc: "Forgejo/Gitea API via @llamaduck/forgejo-ts (ls/call/<METHOD> <path>); base from git origin, token from creds",
     run: async (_argv, args, ctx) => {
+      // A direct `node fj/index.js …` reaches nothing below this line; make sure
+      // it cannot be read as a successful command (see guardedBareEntry).
+      guardedBareEntry();
       const _ = args._ ?? [];
       // pull out global flags
       let flagUrl = null;

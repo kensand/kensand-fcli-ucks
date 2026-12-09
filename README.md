@@ -38,3 +38,25 @@ export default { register };
 ```
 
 Then `git push` and `f up` (or it loads on next run).
+
+## Running a uck's tests from a clone
+
+Deps are **per-uck** and `node_modules/` is gitignored, so a bare `git clone`
+has no installed dependencies and the suites that call them cannot run. `f`
+installs them itself: core's `installDepsInTree()` runs `npm i` in every uck dir
+that has a `package.json` and no `node_modules`, on both the first clone into a
+store bucket and every `f up`. That path only fires through `f`, though — a
+hand-made `git clone` never goes through it, which is why `f fj` works from the
+store while `node --test fj/test/` in a fresh clone fails.
+
+Two commands, in order:
+
+```
+f up                              # installs each uck's deps into ~/.f/ucks/... (or: npm install --prefix fj)
+node fj/test/run-all.mjs          # then run the suite
+```
+
+A uck with deps that is missing them says so and names the exact command rather
+than throwing a bare `ERR_MODULE_NOT_FOUND` — `fj/test/run-all.mjs` prechecks the
+Forgejo SDK before spawning any suite, and `fj` itself reports the install remedy
+when its SDK cannot load. Same rule `web-access` already follows.
