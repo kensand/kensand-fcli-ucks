@@ -155,7 +155,7 @@ function daemonCall(req, socketPath, timeoutMs = DAEMON_TIMEOUT_MS) {
 }
 
 /**
- * The raw lockfile read. FALLBACK ONLY — see CONTRACT C0 (creds/CONTRACT.md).
+ * The raw lockfile read. FALLBACK ONLY — see CONTRACT C0 in the creds uck README.
  * A permanent unlock carries no usable `ttl`, so the ttl arithmetic alone reads a
  * genuinely open store as locked; `permanent`/ttl-less is therefore OPEN, not expired.
  * This must never be the thing that decides locked vs open when a credsApi exists.

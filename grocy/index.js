@@ -110,7 +110,7 @@ function hostFromUrl(u) {
 
 // ---- creds (same protocol as ha/fj ucks) ----
 /**
- * The one way grocy obtains a credential: ask the creds uck (CONTRACT.md §6.1).
+ * The one way grocy obtains a credential: ask the creds uck (CONTRACT C0, its README).
  *
  * Grocy stores THREE things and any of them may come from the store, so this is
  * not a single lookup:
