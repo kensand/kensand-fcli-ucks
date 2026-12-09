@@ -436,8 +436,12 @@ const CORE_F = (() => {
 const CORE_F_REASON =
   "core's `f` binary is not on PATH, so this box cannot start a creds daemon or run `f up`.\n" +
   "      measured: spawnSync(\"f\", [\"--version\"]) -> ENOENT.\n" +
-  "      to run these rungs: install the core bucket (https://github.com/kensand/fcli) so `f`\n" +
-  "      is on PATH, then re-run this suite.";
+  "      to run these rungs: install core so `f` is on PATH — `npm i -g @fcli.dev/f`\n" +
+  "      (https://github.com/fclidev/fcli) — then re-run this suite.\n" +
+  "      (\`f up\` populates a bucket into a HOME; it is not how the binary itself arrives,\n" +
+  "      and an earlier draft of this message said that and sent readers to a bucket for a\n" +
+  "      missing executable. The URL was also wrong: kensand/fcli is 404, the repo is\n" +
+  "      fclidev/fcli. Both checked against the live API, not from memory.)";
 // A skip must be louder than a pass, not quieter. A rung whose precondition is absent from this
 // box has not verified anything, and a suite that reports that as green teaches the reader to
 // trust a number that was never measured.
