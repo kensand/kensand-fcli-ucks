@@ -19,14 +19,27 @@
 //   f fj ls [query]            list/search endpoint names + signatures
 //   f fj call <name> [json]    call a named endpoint; json = merged params
 //   f fj call <name> -f file   read the json body/params from a file
-//   f fj <METHOD> <path> [json]  raw call, e.g. f fj GET /repos/kensand.net/fcli-ucks
+//   f fj <METHOD> <path> [json]  raw call; on POST/PUT/PATCH the json is the
+//                              body (see the json arg shape below)
 //   f fj whoami                call userGetCurrent (needs auth)
 //   f fj version               call getVersion (no auth needed)
 //   f fj urls                  show resolved base url (+ whether a token was found)
 //
-// json arg shape: flat keys map to path params and query params; a "body" key
-// is sent as the request body. For named endpoints that's exactly what the
-// SDK's options object looks like (path/query/body).
+// json arg shape, on a raw <METHOD> <path> call -- measured against the live
+// instance, because every shortcut here silently drops somebody's payload:
+//   {"body":{...}}   the body key is the payload, sent as a JSON object
+//   {"body":"text"}  a comment's payload really is this; kept form-encoded,
+//                    which is the encoding that route accepts
+//   {"title":"x"}    no body key: these keys are FIELDS, so they go out as a
+//                    form-encoded body (measured: this instance applies
+//                    `?title=x` with an empty body, so the old query-string
+//                    reading did write -- but over a transport that reports
+//                    success without one, so it is not a thing to keep)
+//   {"a":1,"body":{}} both, at once: `a` cannot be a query param and a body
+//                    field, so that is a refusal, never a pick-one guess
+// No argument on POST/PUT/PATCH is a usage error: with nothing to send the SDK
+// still fires the request and the 2xx comes back (see requestBody).
+// Named endpoints (`f fj call`) keep the SDK's flat options shape (path/query).
 
 import { execSync } from "node:child_process";
 import fs from "node:fs";
@@ -364,7 +377,14 @@ function ensureJsonObject(obj, src) {
   err("" + src + " did not yield a JSON object");
 }
 
-/** Split a flat param object into { path, query, body } for the SDK.
+/** Split a flat param object into { path, query, body } for a NAMED endpoint.
+ *
+ *  `f fj call` is the only caller: its options object is the SDK's, so flat keys
+ *  are path/query params and a "body" key is the payload. The raw
+ *  `<METHOD> <path> {json}` passthrough must NOT come through here (requestBody
+ *  owns it): with a null template every key becomes a query param, and this
+ *  instance applies a query string to a PATCH as if it were the body -- so that
+ *  is how a payload meant for the wire used to travel in the URL.
  *
  *  `urlTemplate` is the endpoint's path template (e.g. "/repos/{owner}/{repo}")
  *  when known. It is required, not a convenience: the SDK fills `{placeholders}`
@@ -433,6 +453,94 @@ function splitParams(obj, urlTemplate) {
       );
   }
   return { path, query, body };
+}
+
+/**
+ * The { query, body, ctype } a raw `<METHOD> <path> [json]` call should send.
+ *
+ * A flat key on a body-taking verb is a FIELD, not a query param, and this line
+ * is the whole fix. The old code handed every non-"body" key to the SDK as a
+ * query param, and the reason that is wrong is measurable rather than stylistic:
+ * this instance applies a query string to a PATCH. `PATCH …/issues/474?title=X`
+ * with an EMPTY body returned 201 and renamed the issue (verified with curl, so
+ * with no fj in the path). So the old reading wrote the change by accident, over
+ * a transport whose own docs say a body may be silently absent -- a write whose
+ * correctness depends on a side effect of the wrong transport is not a contract.
+ * `{"title":"x"}` now goes out as `title=x` in the BODY, form-encoded, which this
+ * instance also accepts (201, title applied) and which is what the caller meant.
+ *
+ * `{"body":X}` is unchanged and still wins, because that is the documented shape
+ * and because a comment route's payload legitimately IS `{"body":"text"}` (that
+ * call creates a comment on the live instance; sent to the same route as bare
+ * JSON, the identical text is rejected -- "json: cannot unmarshal string into
+ * structs.CreateIssueCommentOption"). So the encoding follows the payload's
+ * shape: an object body is JSON, a scalar body is the form pair that works.
+ *
+ * Mixing a "body" key with other keys on a body-taking verb is a refusal. Those
+ * extra keys cannot be query params (this instance would apply them as fields)
+ * and cannot be body fields (the caller named a body). Any guess picks one and
+ * is a silent drop with a new name, so fj says which keys it has and stops.
+ * Likewise POST/PUT/PATCH with no argument at all: the SDK fires the request
+ * anyway (getValidRequestBody() in dist/client/index.js turns an empty body into
+ * no body) and the instance answers 201 having changed nothing -- exit 0, object
+ * unchanged, the exact lie this uck exists to stop.
+ *
+ * The content type is stated, never inferred. axios guesses application/json for
+ * object data, and that guess is what made the documented shape work at all, but
+ * it is a guess three packages away from the payload it is guessing about.
+ */
+const BODY_VERBS = new Set(["POST", "PUT", "PATCH"]);
+const FORM = "application/x-www-form-urlencoded";
+const JSON_CT = "application/json";
+
+function requestBody(params, rawMethod) {
+  const keys = Object.keys(params).filter((k) => k !== "body");
+  if (!BODY_VERBS.has(rawMethod)) {
+    // GET/HEAD/DELETE/OPTIONS: no payload to route, so keys are query params,
+    // exactly as before -- filtering a list by ?state=open is the common call.
+    return { query: params, body: undefined, ctype: undefined };
+  }
+  // "no body" is exactly the SDK's rule (getValidRequestBody: a serialised body
+  // of "" is no body), which is where a 201-with-no-write comes from. `null` is
+  // included although the instance reads `body=null` as the text "null": a
+  // request whose payload was spelled "no payload" is not a call to forward.
+  const absent = params.body === undefined || params.body === null || params.body === "";
+  if (absent && !keys.length) {
+    err(
+      `${rawMethod} <path> has no request body: the {...} argument is what carries the payload, and this` +
+        (params.body === undefined ? " one is absent." : " one is " + JSON.stringify(params.body) + ".") +
+        "\n" +
+        "  With nothing to send, the request still goes out with an empty body and the instance\n" +
+        "  answers with the UNCHANGED object -- so exit 0 here would mean nothing.\n" +
+        `  f fj ${rawMethod} repos/<owner>/<repo>/issues/<n> '{"title":"new title"}'\n` +
+        `  f fj ${rawMethod} repos/<owner>/<repo>/issues/<n>/comments '{"body":"comment text"}'`,
+    );
+  }
+  if (params.body === undefined) {
+    // Flat keys are fields. Form-encoded, so a non-string value is sent as its
+    // JSON text rather than flattened into something the server reads differently.
+    const body = keys
+      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(typeof params[k] === "string" ? params[k] : JSON.stringify(params[k]))}`)
+      .join("&");
+    return { query: {}, body, ctype: FORM };
+  }
+  if (keys.length) {
+    err(
+      `${rawMethod} was given "body" AND ${keys.map((k) => `"${k}"`).join(", ")}. Those extra keys cannot be\n` +
+        "  query params (this instance applies a query string to a PATCH as if they were body\n" +
+        "  fields) and cannot be fields (a \"body\" key was named). Send one or the other:\n" +
+        `  f fj ${rawMethod} repos/<owner>/<repo>/issues/<n> '{"body":{…}}'\n` +
+        `  f fj ${rawMethod} repos/<owner>/<repo>/issues/<n> '{${keys.map((k) => `"${k}":…`).join(",")}}'\n` +
+        "  (a query string belongs in the path: …?foo=bar)",
+    );
+  }
+  const body = params.body;
+  if (typeof body === "object" && !Array.isArray(body)) {
+    return { query: {}, body, ctype: JSON_CT };
+  }
+  // A comment/issue body is a plain string; that route wants the form pair.
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return { query: {}, body: `body=${encodeURIComponent(text)}`, ctype: FORM };
 }
 
 // ---- output ----
@@ -715,7 +823,8 @@ function usage() {
     "  ls [query]               list/search endpoints (491)\n" +
     "  call <name> [json]       call a named endpoint; json = {key:val,..., body:{...}}\n" +
     "  call <name> -f file      read params from file\n" +
-    "  <METHOD> <path> [json]   raw call, e.g. GET /repos/kensand.net/fcli-ucks\n" +
+    "  <METHOD> <path> [json]   raw call; on POST/PUT/PATCH the json IS the body\n" +
+    "                           e.g. PATCH repos/o/r/issues/1 '{\"title\":\"x\"}'\n" +
     "  whoami                   userGetCurrent (needs auth)\n" +
     "  version                  getVersion (no auth)\n" +
     "  urls                     show resolved base url + token source\n" +
@@ -1418,9 +1527,10 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
   if (rawMethod) {
     // raw passthrough: client.<method>({ url: path, query/body, throwOnError:false })
     // A caller-supplied path is already resolved, so there is no template here.
-    const { path: _ignore, query, body } = splitParams(params, null);
+    const { query, body, ctype } = requestBody(params, rawMethod);
     const method = rawMethod.toLowerCase();
-    const res = await client[method]({ url: rawUrl, query, body, throwOnError: false });
+    const headers = ctype ? { "Content-Type": ctype } : undefined;
+    const res = await client[method]({ url: rawUrl, query, body, headers, throwOnError: false });
     return finish(res);
   }
 

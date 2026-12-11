@@ -20,7 +20,7 @@ f creds set forgejo.kensand.net <token>
 f fj ls [query]                  list/search endpoint names (491)
 f fj call <name> [json]          call a named endpoint; json = {key:val, body:{...}}
 f fj call <name> -f file         read params from file
-f fj <METHOD> <path> [json]      raw call, e.g. GET /repos/<org>/<repo>
+f fj <METHOD> <path> [json]      raw call; the json's body key is the request body
 f fj whoami                      userGetCurrent (needs auth)
 f fj urls                        show resolved base url + token source
 f fj runs [newest|<id>]          list/show action runs
@@ -38,7 +38,38 @@ f fj pr open                     list open PRs of the current repo
 
 `runs`, `joblogs`, and `pr` take `--repo <owner>/<repo>` to target a repo other than the current git origin. In `joblogs`/`runs --joblogs`, any leftover bare token is the grep pattern: `--repo`, `--job` and `--out` each consume their value, so a flag value is never mistaken for the pattern.
 
-`json` arg: flat keys map to path/query params; a `body` key is the request body.
+`json` arg, on a raw `<METHOD> <path>` call — every shortcut here has dropped
+somebody's payload, so the rules below are what was measured on the live instance:
+
+```
+f fj PATCH repos/<org>/<repo>/issues/1        '{"title":"retitle"}'      # flat key = field
+f fj PATCH repos/<org>/<repo>/issues/1        '{"body":{"title":"x"}}'  # body key = payload (JSON)
+f fj POST  repos/<org>/<repo>/issues/1/comments '{"body":"comment text"}'
+f fj GET   repos/<org>/<repo>/issues          '{"state":"open"}'        # GET keys = query params
+```
+
+- On POST/PUT/PATCH a **flat key is a body field**, sent form-encoded — not a query
+  param. This instance *applies* a query string to a PATCH (`?title=X` with an empty
+  body returned 201 and renamed the issue, verified with curl), so the old
+  query-string reading did write: by accident, over a transport whose own contract
+  says a body may be absent. A query string belongs in the path (`…?foo=bar`).
+- A `body` key is the payload and its encoding follows its shape: an object goes out
+  as JSON, a **string stays a form pair** — `POST …/comments '{"body":"text"}'`
+  creates a comment, and the same text sent as bare JSON is rejected there
+  ("json: cannot unmarshal string into structs.CreateIssueCommentOption").
+- `body` **plus** other keys is a refusal, not a guess: those keys cannot be query
+  params (they would apply as fields) and cannot be fields (a body was named).
+- **POST/PUT/PATCH with nothing to send is a usage error, not a request.** With no
+  argument — or `{}`, `{"body":null}`, `{"body":""}` — the SDK fires the request
+  anyway, the instance answers 201 with the UNCHANGED object, and `f fj` exits 0.
+  That was reproduced live on the shipped tree on 2026-12-11, and it is why raw curl
+  looked like the only safe transport. Whether a body is *required* is the endpoint's
+  business (an empty comment POST is answered 201, an empty review POST
+  `[Body]: Required`), so `f fj` refuses at the one thing it can know: you named a
+  body-taking verb and gave it nothing.
+
+`f fj call` is different and unchanged: there, flat keys are path/query params and
+the payload still lives under `body:{…}`.
 
 ## Common replacements
 
@@ -58,6 +89,14 @@ Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pi
 
 ## Gotchas
 
+- **A dropped body looks like a gate refusal, not like a failure.** `POST …/merge`
+  answering `[Do]: Required` is that endpoint's real answer to an *empty* body — the
+  caller's `{"Do":"merge"}` never went out. A *2xx over an empty body* is the worse
+  twin: nothing is refused, nothing is written, and the command prints the unchanged
+  object. That half was live in this uck until 2026-12-11 (`PATCH` with no body key →
+  201, object unchanged, exit 0) and is what `fj/test/raw-body.test.mjs` now refuses
+  at the CLI instead of sending. If a body cannot be serialised, fail loudly; an
+  empty request presented as a completed call is the lie this rule exists to stop.
 - **Reviews: the body says `event=APPROVED`, never `APPROVE`.** Approve and request-changes are
   the *same* endpoint — `POST /repos/{owner}/{repo}/pulls/{index}/reviews` (plus
   `.../reviews/{id}` for the two-step submit); there is no approve-only route, and
@@ -67,8 +106,9 @@ Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pi
   argument is case- and separator-insensitive: `approve`, `APPROVED`,
   `request-changes` and `REQUEST_CHANGES` all go out as the right enum. A failed
   review reports the HTTP status it got back — 403 (cannot approve), 409 (a review
-  already exists) and 422 (bad enum) do not read alike. Raw call, if you bypass the helper:
-  `f fj POST /repos/<o>/<r>/pulls/<n>/reviews '{body:{event:"APPROVED"}}'`.
+  already exists) and 422 (bad enum) do not read alike. Raw call, if you bypass the helper
+  (the argument must be valid JSON — see the `json` arg section above):
+  `f fj POST /repos/<o>/<r>/pulls/<n>/reviews '{"body":{"event":"APPROVED"}}'`.
 - No token: `f fj` fails immediately and says whether creds are locked or unset. Fix with `f creds unlock` / `f creds set <host> <token>`, or pass `--token <tok>`.
 - **All creds access goes through `credsApi.resolveCred` — there is one
   interface, and it is not this uck's to reimplement.** `f fj` reads no
