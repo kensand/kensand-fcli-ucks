@@ -58,14 +58,16 @@ Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pi
 
 ## Gotchas
 
-- **Reviews: `event=APPROVED`, never `APPROVE`.** Approve and request-changes are
+- **Reviews: the body says `event=APPROVED`, never `APPROVE`.** Approve and request-changes are
   the *same* endpoint — `POST /repos/{owner}/{repo}/pulls/{index}/reviews` (plus
   `.../reviews/{id}` for the two-step submit); there is no approve-only route, and
   the only difference between the two operations is the enum string. This instance
   speaks the Forgejo-native enum (`APPROVED | REQUEST_CHANGES | COMMENT`), not
-  GitHub's `APPROVE`; `APPROVE` is rejected. Because the SDK throws the HTTP status
-  away, a wrong enum looks like a silent no-op rather than a 422 — `pr review`
-  confirms by reading back the stored `state`. Raw call, if you bypass the helper:
+  GitHub's `APPROVE`, so a raw call that sends `APPROVE` is rejected. The CLI
+  argument is case- and separator-insensitive: `approve`, `APPROVED`,
+  `request-changes` and `REQUEST_CHANGES` all go out as the right enum. A failed
+  review reports the HTTP status it got back — 403 (cannot approve), 409 (a review
+  already exists) and 422 (bad enum) do not read alike. Raw call, if you bypass the helper:
   `f fj POST /repos/<o>/<r>/pulls/<n>/reviews '{body:{event:"APPROVED"}}'`.
 - No token: `f fj` fails immediately and says whether creds are locked or unset. Fix with `f creds unlock` / `f creds set <host> <token>`, or pass `--token <tok>`.
 - **All creds access goes through `credsApi.resolveCred` — there is one

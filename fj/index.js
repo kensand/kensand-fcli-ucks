@@ -460,6 +460,41 @@ const NL = "\n";
 // and POST .../reviews/{id} take the same body; there is no approve-only route.
 const REVIEW_EVENT = { approve: "APPROVED", request_changes: "REQUEST_CHANGES", comment: "COMMENT" };
 
+// The CLI token a caller types -> the server enum. Case and separator are not
+// meaning here: `approve`, `APPROVED` and `request_changes` all name one event.
+// `--approve` is the same choice typed with a dash, so leading dashes strip too.
+const REVIEW_ALIASES = Object.fromEntries(
+  Object.entries(REVIEW_EVENT).flatMap(([cli, server]) => [[cli, server], [server.toLowerCase(), server]]),
+);
+
+const reviewEvent = (token) =>
+  typeof token === "string"
+    ? REVIEW_ALIASES[token.toLowerCase().replace(/^-+/, "").replace(/[\s-]+/g, "_")] ?? null
+    : null;
+
+// Which argv token may NAME the review event. A flag's operand is data about
+// that flag, so `-b comment` must vote APPROVED with "comment" as the text —
+// main searched all of argv and posted event=COMMENT instead. `-` is stdin, not
+// the COMMENT event typed with one dash; `--approve` is the bare `approve` main
+// accepted, so only a single-dash short flag is excluded here.
+function reviewEventToken(token, body) {
+  if (typeof token !== "string" || token === body || token === "-") return null;
+  if (token.startsWith("-") && !token.startsWith("--")) return null;
+  return reviewEvent(token);
+}
+
+// With throwOnError:false the SDK hands back the AxiosError itself, and `error`
+// holds only the response BODY — the status stays on status/response.status.
+function apiStatus(res) {
+  return res?.status ?? res?.response?.status ?? null;
+}
+
+function apiError(res, fallback) {
+  const status = apiStatus(res);
+  const msg = res?.data?.message || res?.error?.message || (typeof res?.error === "string" ? res.error : "") || fallback;
+  return status ? `${msg} (HTTP ${status})` : msg;
+}
+
 const PR_ICONS = { success: "+", failure: "x", pending: "o", error: "x", cancelled: "-" };
 
 function prStatusLines(s) {
@@ -547,8 +582,7 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     const chk = await client.get({ url: `/repos/${owner}/${repo}/pulls/${number}/merge`, throwOnError: false });
     if (!chk?.error) return process.stdout.write(`merged #${number} (${style})\n`);
     if (res?.error) {
-      const msg = res.data?.message || res.data?.error || res.error?.message || (typeof res.error === "string" ? res.error : "");
-      return err(`merge #${number} failed: ${msg || "server rejected the merge (already merged, blocked by protections, or lacking approvals)"}`);
+      return err(`merge #${number} failed: ${apiError(res, "server rejected the merge (already merged, blocked by protections, or lacking approvals)")}`);
     }
     return err(`merge #${number} NOT confirmed: server accepted the call but the PR is not marked merged (approvals/protections?)`);
   }
@@ -561,38 +595,36 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   if (sub === "review") {
-    // One endpoint for approve AND request-changes: POST /reviews (two-step:
-    // POST /reviews then POST /reviews/{id}). There is no separate approve
-    // endpoint; the ONLY difference is the enum string in `event`.
-    //
-    // On this instance the enum is the Forgejo-native one, NOT the GitHub one:
-    //   APPROVED | REQUEST_CHANGES | COMMENT
-    // Sending GitHub's "APPROVE" is rejected — and the SDK throws HTTP status
-    // away, so a wrong enum used to look like a mysterious failure. See
-    // REVIEW_EVENT in this block.
-    let event = null;
-    if (rest.includes("approve") || rest.includes("--approve")) event = REVIEW_EVENT.approve;
-    if (rest.includes("request-changes") || rest.includes("--request-changes")) event = REVIEW_EVENT.request_changes;
-    if (rest.includes("comment") || rest.includes("--comment")) event = REVIEW_EVENT.comment;
-    if (!event) return err("pr review needs approve | request-changes | comment");
-    if (!number) return err("pr review needs a PR number");
+    // One endpoint for approve AND request-changes: POST /reviews, and the ONLY
+    // difference between them is the enum in `event`. This instance speaks the
+    // Forgejo-native enum (REVIEW_EVENT), not GitHub's APPROVE.
+    // The body is claimed BEFORE the event is looked up: main searched all of
+    // argv, so `-b comment` posted event=COMMENT and `-b request-changes` filed
+    // a reject on a PR the caller was approving — the caller's own review text
+    // became the ballot.
     const bi = rest.indexOf("-b");
     const body = bi !== -1 ? rest[bi + 1] : undefined;
+    const words = bi === -1 ? rest : rest.filter((_, i) => i !== bi && i !== bi + 1);
+    const operands = new Set(Object.values(parseFlags(words).values));
+
+    let event = null;
+    for (const token of words) {
+      if (operands.has(token)) continue;
+      event = reviewEventToken(token, body);
+      if (event) break;
+    }
+    if (!event) return err(`pr review needs one of ${Object.values(REVIEW_EVENT).join("|")}`);
+    if (!number) return err("pr review needs a PR number");
     const res = await client.post({
       url: `/repos/${owner}/${repo}/pulls/${number}/reviews`,
       body: body === undefined ? { event } : { event, body },
       throwOnError: false,
     });
-    // The SDK strips HTTP status, so the response body is the only evidence.
-    // A rejected enum returns {errors:{event:[...]}} or {message:...} with no
-    // status to read, so verify the state the server actually stored.
     const state = res?.data?.state;
-    if (state === event) return process.stdout.write(`review #${number}: ${state}\n`);
-    const msg = res?.data?.message
-      || (res?.data?.errors && JSON.stringify(res.data.errors))
-      || (typeof res?.data === "string" ? res.data : "")
-      || "server rejected the review";
-    return err(`review #${number} failed: ${msg} (event must be one of ${Object.values(REVIEW_EVENT).join("|")})`);
+    if (state === event && !res?.error) return process.stdout.write(`review #${number}: ${state}\n`);
+    const msg = res?.data?.errors?.[0] || apiError(res, "server rejected the review");
+    const hint = apiStatus(res) === 422 ? ` event must be one of ${Object.values(REVIEW_EVENT).join("|")}` : "";
+    return err(`review #${number} failed: ${msg}${hint}`);
   }
 
   if (sub === "create" || sub === "new") {
@@ -700,7 +732,7 @@ function usage() {
     "                           open a PR; head/title inferred from the current\n" +
     "                           branch, base from origin/HEAD (default main)\n" +
     "  pr merge [number] [-m squash|merge|rebase]   merge a PR (default squash)\n" +
-    "  pr review [number] <approve|request-changes|comment> [-b text]   (event=APPROVED, not APPROVE)\n" +
+    "  pr review [number] <approve|request-changes|comment> [-b text]   (sends event=APPROVED, not APPROVE)\n" +
     "  pr status <sha|ref>      commit CI status (e.g. HEAD, origin/main)\n" +
     "  pr open                  list open PRs of the current repo\n" +
     "  --repo <owner>/<repo>    (runs/joblogs/pr) target repo; default: git origin\n" +
@@ -1420,7 +1452,7 @@ function finish(res) {
     // than none -- it advertises protection for a case that is actually handled
     // one branch up, by the `res.error` test itself.
     const msg = e.response?.data?.message || e.message || e.code || "request failed";
-    err(`API error ${msg}`.trim());
+    err(`API error ${msg}${apiStatus(res) ? ` (HTTP ${apiStatus(res)})` : ""}`.trim());
   }
   out(res?.data !== undefined ? res.data : res);
 }
