@@ -518,10 +518,29 @@ const BODY_VERBS = new Set(["POST", "PUT", "PATCH"]);
 const FLAT_BODY_ROUTES = [/\/pulls\/\d+\/merge$/];
 const isFlatBodyRoute = (url) => FLAT_BODY_ROUTES.some((re) => re.test(url.split("?")[0]));
 
+// The one marker fj puts on its OWN side of the argument boundary: it says
+// "this param object arrived as a whole JSON document (a -f file), so the
+// document IS the body". It is stripped by rawRequest() before anything reaches
+// the client, so it never rides the wire; requestBody() never sees it because
+// the raw route consults rawRequest() first.
+const ARG_OBJECT = "__fjArgObject";
+
 const FORM = "application/x-www-form-urlencoded";
 const JSON_CT = "application/json";
 
 function requestBody(params, rawMethod, rawUrl = "") {
+  // A document that arrived whole (a -f file) is the body, verbatim, on any
+  // verb that has one. This is the ONLY place the marker is interpreted.
+  if (params[ARG_OBJECT] === true) {
+    if (!BODY_VERBS.has(rawMethod)) {
+      const rest = { ...params };
+      delete rest[ARG_OBJECT];
+      return { query: rest, body: undefined, ctype: undefined };
+    }
+    const body = { ...params };
+    delete body[ARG_OBJECT];
+    return { query: {}, body, ctype: JSON_CT };
+  }
   const keys = Object.keys(params).filter((k) => k !== "body");
   if (!BODY_VERBS.has(rawMethod)) {
     // GET/HEAD/DELETE/OPTIONS: no payload to route, so keys are query params,
@@ -1932,6 +1951,34 @@ export function register(_ctx) {
         const rawUrl = rest[0];
         if (!rawUrl) err(`${method} requires a path, e.g. ${method} /repos/kensand.net/fcli-ucks`);
         let params = {};
+        // -f <file>: the one argument form that survives every shell, and the
+        // raw path was the only branch that never read it (`call` has read -f
+        // since forever). Measured on main before this commit:
+        //   f fj POST /repos/o/r/issues/38/comments -f comment.json
+        //     -> exit 1, ZERO requests: "POST <path> has no request body: the
+        //        {...} argument is what carries the payload, and this one is
+        //        absent." The file's bytes never reached a parser, so a caller
+        //        who used the most shell-proof form got a refusal that named an
+        //        argument they had not tried to pass.
+        // The file is parsed strictly and handed to main's requestBody() as
+        // params.body, so NOTHING about encoding changes here: an object body
+        // still goes out as application/json, a string "body" still goes out as
+        // the form pair the comment endpoint needs. Strict-or-refuse, because a
+        // wrapper that guesses at a payload is a wrapper that drops one.
+        const fiRaw = rest.indexOf("-f");
+        if (fiRaw !== -1) {
+          const file = rest[fiRaw + 1];
+          if (!file) err("-f requires a file path");
+          let rawTxt;
+          try { rawTxt = fs.readFileSync(file, "utf8"); }
+          catch (e) { err("cannot read " + file + ": " + e.message); }
+          let parsed;
+          try { parsed = JSON.parse(rawTxt); }
+          catch (e) { err("" + file + " is not valid JSON: " + e.message); }
+          params = ensureJsonObject(parsed, file);
+          params[ARG_OBJECT] = true; // a file's object IS the body, whole and verbatim
+          rest.splice(fiRaw, 2);
+        }
         const maybeJson = rest[1];
         if (maybeJson && maybeJson.trim().startsWith("{")) {
           params = parseJsonArg(maybeJson);
