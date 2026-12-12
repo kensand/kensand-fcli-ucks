@@ -1933,7 +1933,22 @@ export function register(_ctx) {
         if (!rawUrl) err(`${method} requires a path, e.g. ${method} /repos/kensand.net/fcli-ucks`);
         let params = {};
         const maybeJson = rest[1];
-        if (maybeJson && maybeJson.trim().startsWith("{")) params = parseJsonArg(maybeJson);
+        if (maybeJson && maybeJson.trim().startsWith("{")) {
+          params = parseJsonArg(maybeJson);
+        } else {
+          // Same key=value fallback the named-endpoint path uses, so a raw call
+          // does not silently drop its arguments when they are not one JSON arg.
+          for (const tok of rest.slice(1)) {
+            const eq = tok.indexOf("=");
+            if (eq <= 0) continue;
+            const raw = tok.slice(eq + 1);
+            let v = raw;
+            if (raw !== "" && /^[[{\d-]|^(true|false|null)$/.test(raw)) {
+              try { v = JSON.parse(raw); } catch { /* keep as string */ }
+            }
+            params[tok.slice(0, eq)] = v;
+          }
+        }
         return cmdCall(null, params, rawUrl.startsWith("/") ? rawUrl : "/" + rawUrl, method, credsApi, opts);
       }
 
