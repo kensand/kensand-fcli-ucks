@@ -38,25 +38,48 @@ f fj pr open                     list open PRs of the current repo
 
 `runs`, `joblogs`, and `pr` take `--repo <owner>/<repo>` to target a repo other than the current git origin. In `joblogs`/`runs --joblogs`, any leftover bare token is the grep pattern: `--repo`, `--job` and `--out` each consume their value, so a flag value is never mistaken for the pattern.
 
-`json` arg, on a raw `<METHOD> <path>` call — every shortcut here has dropped
+`json` arg, on a raw `<METHOD> <path>` call. **The wire contract (item 120, 2026-12-12):
+a write body goes out as `application/json`.** Nothing about the payload's shape picks the
+encoding any more, and no raw route is form-encoded. Every shortcut here has dropped
 somebody's payload, so the rules below are what was measured on the live instance:
 
 ```
-f fj PATCH repos/<org>/<repo>/issues/1        '{"title":"retitle"}'      # flat key = field
-f fj PATCH repos/<org>/<repo>/issues/1        '{"body":{"title":"x"}}'  # body key = payload (JSON)
+f fj PATCH repos/<org>/<repo>/issues/1          '{"title":"retitle"}'     # flat key = field (JSON)
+f fj PATCH repos/<org>/<repo>/issues/1          title=retitle milestone=3 # key=value = same fields
+f fj PATCH repos/<org>/<repo>/issues/1          '{"body":{"title":"x"}}' # body key = payload
 f fj POST  repos/<org>/<repo>/issues/1/comments '{"body":"comment text"}'
-f fj GET   repos/<org>/<repo>/issues          '{"state":"open"}'        # GET keys = query params
+f fj POST  repos/<org>/<repo>/issues/1/comments -f comment.json          # the file's bytes ARE the body
+f fj GET   repos/<org>/<repo>/issues            '{"state":"open"}'        # GET keys = query params
 ```
 
-- On POST/PUT/PATCH a **flat key is a body field**, sent form-encoded — not a query
+- On POST/PUT/PATCH a **flat key is a body field, sent as `application/json`** — never a query
   param. This instance *applies* a query string to a PATCH (`?title=X` with an empty
   body returned 201 and renamed the issue, verified with curl), so the old
   query-string reading did write: by accident, over a transport whose own contract
   says a body may be absent. A query string belongs in the path (`…?foo=bar`).
-- A `body` key is the payload and its encoding follows its shape: an object goes out
-  as JSON, a **string stays a form pair** — `POST …/comments '{"body":"text"}'`
-  creates a comment, and the same text sent as bare JSON is rejected there
-  ("json: cannot unmarshal string into structs.CreateIssueCommentOption").
+- A `body` key is the payload and is **never unwrapped**. A `body` key holding a
+  **scalar goes out as that named field inside a JSON document** (`{"body":"text"}` →
+  `{"body":"text"}` on the wire). It used to travel as the form pair `body=text`;
+  re-measured on the comment route for this change (issue 474 of kensand.net/607-infrastructure,
+  2026-12-12, comments 51700/51701, created then deleted): the form pair gave 201, the
+  JSON field document gave 201, and a **bare** JSON string gave 422
+  "cannot unmarshal string into structs.CreateIssueCommentOption". A bare scalar is
+  therefore refused; the named field is not.
+- **`key=value` arguments still work on the raw path** (they exist because shells mangle
+  JSON args) and now ship as the same JSON object: `title=a&b=c milestone=3` →
+  `{"title":"a&b=c","milestone":3}`. Which argument form a call is, is decided by the first
+  token's **shape** (`k=v` or not) — never by whether a token happens to parse. A non-pair
+  token among pairs is a refusal rather than a silent drop.
+- **An argument that is not a JSON object is refused on a write, and it never goes out
+  bodiless.** `'"{"a":1}"'` (a double-encoded payload), `42`, `true`, `[1,2]`, and an
+  argument that is not JSON at all used to end the argument parsing and be *dropped*, so the
+  request went out with no payload and the instance answered 201 over the unchanged object.
+  Now each is exit 1 with the value named, and zero requests.
+- **`-f <file>` plus an inline `{...}` is a refusal, not a precedence.** `-f` shipped so a
+  file's bytes reach the wire verbatim (and they do: the file's own text is the body, so an
+  array document stays an array); whichever source a precedence picked, the other would have been
+  dropped from a write and the response would have looked the same. A scalar file and `-f` on
+  GET/DELETE are refused for the same family of reason.
 - `body` **plus** other keys is a refusal, not a guess: those keys cannot be query
   params (they would apply as fields) and cannot be fields (a body was named).
 - **One raw route wants a FLAT body: `POST …/pulls/<n>/merge`** takes
@@ -65,6 +88,7 @@ f fj GET   repos/<org>/<repo>/issues          '{"state":"open"}'        # GET ke
   which is the same wording a permission refusal uses. `f fj` refuses that shape before
   sending and prints the flat form; it never rewrites the caller's JSON, because
   unwrapping `{body: X}` is the transformation that breaks the comment shape elsewhere.
+  This is a SHAPE refusal, not an encoding exception: the flat body goes out as JSON too.
   Every other raw route takes `body:{…}` for its payload.
 - **A rejected write exits non-zero, and a write answered with no body exits non-zero
   too.** The error line carries the HTTP status and the raw response body, so a 403
