@@ -59,6 +59,17 @@ f fj GET   repos/<org>/<repo>/issues          '{"state":"open"}'        # GET ke
   ("json: cannot unmarshal string into structs.CreateIssueCommentOption").
 - `body` **plus** other keys is a refusal, not a guess: those keys cannot be query
   params (they would apply as fields) and cannot be fields (a body was named).
+- **One raw route wants a FLAT body: `POST …/pulls/<n>/merge`** takes
+  `{"Do":"merge|squash|rebase"}` at the top level, so `{"body":{"Do":"merge"}}` is not a
+  payload there — the route never reads a `body` object and answers `[Do]: Required`,
+  which is the same wording a permission refusal uses. `f fj` refuses that shape before
+  sending and prints the flat form; it never rewrites the caller's JSON, because
+  unwrapping `{body: X}` is the transformation that breaks the comment shape elsewhere.
+  Every other raw route takes `body:{…}` for its payload.
+- **A rejected write exits non-zero, and a write answered with no body exits non-zero
+  too.** The error line carries the HTTP status and the raw response body, so a 403
+  (you may not) and a 422 (wrong shape) are not the same sentence, and a proxy's HTML
+  error page is not reported as `request failed`.
 - **POST/PUT/PATCH with nothing to send is a usage error, not a request.** With no
   argument — or `{}`, `{"body":null}`, `{"body":""}` — the SDK fires the request
   anyway, the instance answers 201 with the UNCHANGED object, and `f fj` exits 0.
@@ -91,11 +102,14 @@ Find the exact endpoint name with `f fj ls <word>` when unsure (e.g. `f fj ls pi
 
 - **A dropped body looks like a gate refusal, not like a failure.** `POST …/merge`
   answering `[Do]: Required` is that endpoint's real answer to an *empty* body — the
-  caller's `{"Do":"merge"}` never went out. A *2xx over an empty body* is the worse
-  twin: nothing is refused, nothing is written, and the command prints the unchanged
-  object. That half was live in this uck until 2026-12-11 (`PATCH` with no body key →
-  201, object unchanged, exit 0) and is what `fj/test/raw-body.test.mjs` now refuses
-  at the CLI instead of sending. If a body cannot be serialised, fail loudly; an
+  caller's `{"Do":"merge"}` never went out, and the two ways that happens are nesting it
+  under `body` (rejected locally now, with the flat form printed) and a wrapper that
+  cannot serialise it. A *2xx over an empty body* is the worse twin: nothing is refused,
+  nothing is written, and the command prints the unchanged object. That half was live in
+  this uck until 2026-12-11 (`PATCH` with no body key → 201, object unchanged, exit 0)
+  and is what `fj/test/raw-body.test.mjs` refuses at the CLI instead of sending; a write
+  whose response carries no body at all now exits non-zero too
+  (`fj/test/api-error-report.test.mjs`). If a body cannot be serialised, fail loudly; an
   empty request presented as a completed call is the lie this rule exists to stop.
 - **Reviews: the body says `event=APPROVED`, never `APPROVE`.** Approve and request-changes are
   the *same* endpoint — `POST /repos/{owner}/{repo}/pulls/{index}/reviews` (plus

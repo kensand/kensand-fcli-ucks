@@ -352,6 +352,23 @@ async function makeClient(url, token) {
   // form the SDK's own README documents) and `Bearer <pat>`; verified against
   // this instance with each. `token` is used.
   if (token) cfg.headers = { Authorization: "token " + token };
+  // Keep the response body as text for a status axios treats as an error.
+  //
+  // Without this, axios parses a JSON error body into an object before the SDK
+  // can see it, and the SDK hands back only `e.response.data` (`e.error`), so
+  // every reader below has one field to work with: the server's `message`.
+  // Forgejo's 422 bodies carry more than that -- `{errors:[…], message, url}` --
+  // and the extra entries are the difference between "your body shape was
+  // rejected" and "you lack permission". A proxy or an HTML error page parses
+  // to nothing at all, which is why `rawErrorBody` keeps the text too.
+  //
+  // `throwOnError:false` still returns the same AxiosError with the same keys;
+  // only `e.response.data` gains a type, and every reader of it reads a string.
+  //
+  // A caller that needs the bytes, not the text, says so per request: axios
+  // takes `responseType` from the request options too, and the log download
+  // passes "arraybuffer", so this default never touches binary responses.
+  cfg.responseType = "text";
   return _clientMod.createClient(_clientMod.createConfig(cfg));
 }
 
@@ -490,10 +507,21 @@ function splitParams(obj, urlTemplate) {
  * it is a guess three packages away from the payload it is guessing about.
  */
 const BODY_VERBS = new Set(["POST", "PUT", "PATCH"]);
+// The raw routes whose payload is a flat field rather than a `body` object.
+// POST .../pulls/{index}/merge is the only one found on this instance: its option
+// struct is {Do, merge_when_checks_succeed}, so `{"body":{"Do":"merge"}}` nests a
+// field the route never looks for and the server answers `[Do]: Required` -- the
+// same words a permission refusal uses. fj refuses that shape locally rather than
+// unwrapping it: unwrapping is the one transformation SKILL.md forbids, because
+// `{"body":"text"}` is a legitimate payload everywhere else and a wrapper that
+// "helpfully" unwraps one key eventually unwraps the wrong call.
+const FLAT_BODY_ROUTES = [/\/pulls\/\d+\/merge$/];
+const isFlatBodyRoute = (url) => FLAT_BODY_ROUTES.some((re) => re.test(url.split("?")[0]));
+
 const FORM = "application/x-www-form-urlencoded";
 const JSON_CT = "application/json";
 
-function requestBody(params, rawMethod) {
+function requestBody(params, rawMethod, rawUrl = "") {
   const keys = Object.keys(params).filter((k) => k !== "body");
   if (!BODY_VERBS.has(rawMethod)) {
     // GET/HEAD/DELETE/OPTIONS: no payload to route, so keys are query params,
@@ -532,6 +560,16 @@ function requestBody(params, rawMethod) {
         `  f fj ${rawMethod} repos/<owner>/<repo>/issues/<n> '{"body":{…}}'\n` +
         `  f fj ${rawMethod} repos/<owner>/<repo>/issues/<n> '{${keys.map((k) => `"${k}":…`).join(",")}}'\n` +
         "  (a query string belongs in the path: …?foo=bar)",
+    );
+  }
+  if (isFlatBodyRoute(rawUrl)) {
+    err(
+      `${rawMethod} ${rawUrl} takes a FLAT body: {"Do":"merge|squash|rebase"}. A payload nested\n` +
+        '  under "body" is not what this route reads, and its answer would be the same\n' +
+        '  "[Do]: Required" a permission refusal gives -- so fix the shape here instead of\n' +
+        "  sending a request whose refusal cannot be read:\n" +
+        `  f fj ${rawMethod} ${rawUrl} '{"Do":"merge"}'\n` +
+        "  (the helper does this for you: f fj pr merge <n> -m merge)",
     );
   }
   const body = params.body;
@@ -597,10 +635,65 @@ function apiStatus(res) {
   return res?.status ?? res?.response?.status ?? null;
 }
 
+/** The server's own answer: its `message`, then the raw bytes, then the status.
+ *
+ * All three parts answer a different question and none of them is derivable
+ * from the others. `message` is the sentence Forgejo writes for a human; the
+ * raw body carries what that sentence cannot (a 422's `errors[]` names the
+ * field, a proxy's HTML names the firewall, not the instance); the status is
+ * what separates "shape rejected" (422) from "you may not" (403) when both
+ * bodies are empty.
+ */
 function apiError(res, fallback) {
   const status = apiStatus(res);
-  const msg = res?.data?.message || res?.error?.message || (typeof res?.error === "string" ? res.error : "") || fallback;
+  const message = apiErrorMessage(res);
+  const raw = rawErrorBody(res);
+  // The raw body is the message plus fields, so a body that adds nothing gets
+  // printed once. `{}` — what the SDK substitutes for an empty body — carries no
+  // more than the fallback line would, so it is not printed either.
+  const extra = raw && raw !== message && raw !== "{}" ? raw : "";
+  const msg = [message || extra, extra && message ? `body: ${extra}` : ""].filter(Boolean).join(" | ") || fallback;
   return status ? `${msg} (HTTP ${status})` : msg;
+}
+
+// The SDK's `error` IS the response body (`e.error = e.response?.data ?? {}`),
+// so a parsed body shows up there and the untouched bytes show up in
+// `response.data` because makeClient asks axios for text.
+function rawErrorBody(res) {
+  const raw = res?.response?.data ?? (typeof res?.error === "string" ? res.error : undefined);
+  if (raw === undefined || raw === null) return "";
+  const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+  return text.trim();
+}
+
+function apiErrorMessage(res) {
+  // With `responseType:"text"` (see makeClient) the body never parses, so the
+  // SDK's `error` — which IS `response.data` — is the raw string, not an object.
+  // The JSON body is read from those bytes; if they are not JSON there is no
+  // message key and the caller falls back to the raw text.
+  const parsed = parseErrorJson(res);
+  const nested = typeof res?.error?.message === "string" ? res.error.message : "";
+  return parsed?.message || parsed?.errors?.join("; ") || nested || "";
+}
+
+function parseErrorJson(res) {
+  if (res?.error && typeof res.error === "object") return res.error;
+  const raw = rawErrorBody(res);
+  if (!raw || raw[0] !== "{") return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+// The SDK parses a success body itself, so `data` is an object there; this reads
+// the same bytes as an object for a response it left as text.
+function apiData(res) {
+  if (res?.data && typeof res.data === "object") return res.data;
+  if (typeof res?.data !== "string" || !res.data.trim()) return null;
+  try { return JSON.parse(res.data); } catch { return null; }
+}
+
+function rawSuffix(res) {
+  const raw = rawErrorBody(res);
+  return raw ? ` | body: ${raw}` : "";
 }
 
 const PR_ICONS = { success: "+", failure: "x", pending: "o", error: "x", cancelled: "-" };
@@ -648,8 +741,12 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     }
     const pr = (await getJson(`/repos/${owner}/${repo}/pulls/${n}`)).data;
     if (!pr || pr.message) return err(`pr ${n}: ${pr?.message ?? "not found"}`);
-    const merge = pr.merged ? "merged" : pr.has_conflicts ? "CONFLICTS" : pr.mergeable ? "mergeable" : "unknown";
-    const lines = [`#${n} ${pr.title} [${pr.state}]`, `  merge: ${merge}`];
+    // `merged` is the state this line exists to report, and `pr.merged` is what
+    // the instance answers for it: a merged PR is mergeable=false with a null
+    // mergeable_state, so the lowercase "mergeable" wording made a finished merge
+    // read as an open question. Measured on a merged PR of this instance.
+    const state = pr.merged ? "MERGED" : pr.has_conflicts ? "CONFLICTS" : pr.mergeable ? "mergeable" : "unknown";
+    const lines = [`#${n} ${pr.title} [${pr.state}]`, `  merge: ${state}`];
     const commits = (await getJson(`/repos/${owner}/${repo}/pulls/${n}/commits`)).data;
     if (Array.isArray(commits) && commits.length) {
       const head = commits[commits.length - 1].sha;
@@ -684,9 +781,12 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     // ignores unknown fields and the call silently did nothing while this
     // wrapper still printed "merged".)
     const res = await client.post({ url: `/repos/${owner}/${repo}/pulls/${number}/merge`, body: { Do: style, merge_when_checks_succeed: false }, throwOnError: false });
-    // The SDK discards HTTP status: on error, data/message may be empty
-    // (e.g. 405 already-merged, 403 no-permission). Use the merged-marker
-    // endpoint as the source of truth in every case.
+    // The read-back is the only proof, and it is what this branch exits on.
+    // A 2xx over an empty body is the instance's documented answer to a payload
+    // it did not need, so the POST's own status cannot distinguish "merged" from
+    // "nothing happened": GET .../merge answers 204 for a merged PR and 404 for
+    // one that is still open (measured against this instance). An earlier
+    // revision reported "merged" from the POST alone and was wrong.
     const chk = await client.get({ url: `/repos/${owner}/${repo}/pulls/${number}/merge`, throwOnError: false });
     if (!chk?.error) return process.stdout.write(`merged #${number} (${style})\n`);
     if (res?.error) {
@@ -728,11 +828,17 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
       body: body === undefined ? { event } : { event, body },
       throwOnError: false,
     });
-    const state = res?.data?.state;
-    if (state === event && !res?.error) return process.stdout.write(`review #${number}: ${state}\n`);
-    const msg = res?.data?.errors?.[0] || apiError(res, "server rejected the review");
+    // `state` is the instance's own record of the review it filed, so it is the
+    // proof the ballot is the one that was asked for. The SDK parses a success
+    // body and leaves an error body as text, which is why this reads through
+    // apiData() and checks `error` rather than assuming `data` exists.
+    const posted = apiData(res);
+    if (!res?.error && posted?.state === event) return process.stdout.write(`review #${number}: ${posted.state}\n`);
+    if (!res?.error) {
+      return err(`review #${number} failed: the instance answered HTTP ${apiStatus(res) ?? "2xx"} without the ${event} review it was asked to file${rawSuffix(res)}`);
+    }
     const hint = apiStatus(res) === 422 ? ` event must be one of ${Object.values(REVIEW_EVENT).join("|")}` : "";
-    return err(`review #${number} failed: ${msg}${hint}`);
+    return err(`review #${number} failed: ${apiError(res, "server rejected the review")}${hint}`);
   }
 
   if (sub === "create" || sub === "new") {
@@ -806,8 +912,7 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
       throwOnError: false,
     });
     if (res?.error) {
-      const msg = res.data?.message || res.data?.errors?.[0] || res.data?.error || res.error?.message || "create failed";
-      return err(`pr create failed: ${msg}`);
+      return err(`pr create failed: ${apiError(res, "the instance refused to create the pull request")}`);
     }
     const pr = res.data ?? {};
     if (!pr.number) return err(`pr create: unexpected response (${JSON.stringify(pr).slice(0, 160)})`);
@@ -825,6 +930,8 @@ function usage() {
     "  call <name> -f file      read params from file\n" +
     "  <METHOD> <path> [json]   raw call; on POST/PUT/PATCH the json IS the body\n" +
     "                           e.g. PATCH repos/o/r/issues/1 '{\"title\":\"x\"}'\n" +
+    "                           flat-body routes take the field at the top level:\n" +
+    "                           POST repos/o/r/pulls/1/merge '{\"Do\":\"merge\"}'\n" +
     "  whoami                   userGetCurrent (needs auth)\n" +
     "  version                  getVersion (no auth)\n" +
     "  urls                     show resolved base url + token source\n" +
@@ -841,6 +948,7 @@ function usage() {
     "                           open a PR; head/title inferred from the current\n" +
     "                           branch, base from origin/HEAD (default main)\n" +
     "  pr merge [number] [-m squash|merge|rebase]   merge a PR (default squash)\n" +
+    "                           (POST .../merge wants a FLAT {\"Do\":...} body; not body:{...})\n" +
     "  pr review [number] <approve|request-changes|comment> [-b text]   (sends event=APPROVED, not APPROVE)\n" +
     "  pr status <sha|ref>      commit CI status (e.g. HEAD, origin/main)\n" +
     "  pr open                  list open PRs of the current repo\n" +
@@ -1453,8 +1561,7 @@ async function cmdJoblogs(rest, flagUrl, flagToken, credsApi, opts) {
     throwOnError: false,
   });
   if (res?.error) {
-    const msg = res.error?.response?.data?.message || res.error?.message || "request failed";
-    err(`log download failed: ${msg} (need read access to repo actions)`);
+    err(`log download failed: ${apiError(res, "need read access to repo actions")}`);
   }
   const buf = Buffer.from(res?.data ?? Buffer.alloc(0));
   // Minimal ZIP central-directory reader (stored + deflate entries via
@@ -1527,11 +1634,11 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
   if (rawMethod) {
     // raw passthrough: client.<method>({ url: path, query/body, throwOnError:false })
     // A caller-supplied path is already resolved, so there is no template here.
-    const { query, body, ctype } = requestBody(params, rawMethod);
+    const { query, body, ctype } = requestBody(params, rawMethod, rawUrl);
     const method = rawMethod.toLowerCase();
     const headers = ctype ? { "Content-Type": ctype } : undefined;
     const res = await client[method]({ url: rawUrl, query, body, headers, throwOnError: false });
-    return finish(res);
+    return finish(res, BODY_VERBS.has(rawMethod));
   }
 
   const fn = _sdk[name];
@@ -1541,28 +1648,39 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
   const urlTemplate = pm.get(name)?.url || null;
   const { path, query, body } = splitParams(params, urlTemplate);
   const res = await fn({ client, path, query, body, throwOnError: false });
-  return finish(res);
+  return finish(res, body !== undefined && body !== null);
 }
 
-function finish(res) {
+/** Report one SDK response, or exit non-zero.
+ *
+ * A non-2xx always exits non-zero and carries the status and the server's own
+ * bytes: "API error [Do]: Required" cannot tell a rejected body shape from a
+ * rejected permission, and a bare `request failed` could not even tell a 403
+ * from a 422.
+ *
+ * `sentBody` says whether THIS call had a payload to route, and it is what makes
+ * a bodiless 2xx to a write an error rather than a success. `requestBody()`
+ * already refuses a body-taking verb with nothing to send, so a write that did
+ * reach the instance and came back with no body at all has nothing on the server
+ * side to point at -- and a caller scripting around `f fj` reads exit 0 as "the
+ * write landed". The measured shape is a 200/201 whose body is empty.
+ *
+ * 204 is excluded because it is a route's way of SAYING "done, nothing to
+ * return" (GET .../pulls/<n>/merge answers 204 for a merged PR), and `{}` is
+ * excluded because the server did answer with a document.
+ */
+function finish(res, sentBody = false) {
   if (res && res.error) {
-    const e = res.error;
-    // This SDK discards the status code: on error, `response` is an empty object
-    // and the only fields are {message, url}. Everything below is therefore
-    // keyed on message text and on whether data came back, NOT on status.
-    //
-    // A 204 needs no special case, because the SDK does not report it as an
-    // error at all: measured against this instance, GET .../pulls/21/merge (a
-    // merged PR) yields {error: false, data: ""} and the unmerged one yields
-    // {error: true, message: "The target couldn't be found."}. An earlier
-    // revision of this function carried a `status >= 200 && < 300` guard for
-    // exactly that case; it could never fire, since `status` is always undefined
-    // here. Verified by deleting the guard: the merged check still passed. It is
-    // gone rather than commented, because a guard that cannot execute is worse
-    // than none -- it advertises protection for a case that is actually handled
-    // one branch up, by the `res.error` test itself.
-    const msg = e.response?.data?.message || e.message || e.code || "request failed";
-    err(`API error ${msg}${apiStatus(res) ? ` (HTTP ${apiStatus(res)})` : ""}`.trim());
+    err(`API error ${apiError(res, "the instance returned no body")}`.trim());
+  }
+  const empty =
+    res?.data === undefined || res?.data === null ||
+    (typeof res?.data === "string" && res.data.trim() === "");
+  if (sentBody && empty && apiStatus(res) !== 204) {
+    err(
+      `the instance answered HTTP ${apiStatus(res) ?? "2xx"} with no body, so nothing is known to be written.` +
+        "\n  A write whose response carries neither a body nor a 204 is not a completed write, and exit 0"
+    );
   }
   out(res?.data !== undefined ? res.data : res);
 }
