@@ -25,25 +25,31 @@
 //   f fj version               call getVersion (no auth needed)
 //   f fj urls                  show resolved base url (+ whether a token was found)
 //
-// json arg shape, on a raw <METHOD> <path> call -- measured against the live
-// instance, because every shortcut here silently drops somebody's payload:
-//   {"body":{...}}   the body key is the payload, sent as a JSON object
-//   {"body":"text"}  a comment's payload really is this; kept form-encoded,
-//                    which is the encoding that route accepts
-//   {"title":"x"}    no body key: these keys are FIELDS, so they go out as a
-//                    form-encoded body (measured: this instance applies
-//                    `?title=x` with an empty body, so the old query-string
-//                    reading did write -- but over a transport that reports
-//                    success without one, so it is not a thing to keep)
+// json arg shape, on a raw <METHOD> <path> call. THE CONTRACT (item 120): a write
+// body goes out as application/json. The payload's shape never picks the encoding.
+//   {"title":"x"}    a flat object IS the payload: those keys, that content type
+//   {"body":{...}}   the body key is the payload; sent as that object, never unwrapped
+//   {"body":"text"}  the named field goes out inside a JSON document: {"body":"text"}.
+//                    It used to travel as the form pair body=text; the comment route
+//                    accepts both (measured 201 for each, 2026-12-12), and a form pair
+//                    is not available under a JSON content type
+//   "{"a":1}", 42, [1,2]  an argument that is not a JSON object is refused on a write,
+//                    never dropped and never sent bodiless
 //   {"a":1,"body":{}} both, at once: `a` cannot be a query param and a body
 //                    field, so that is a refusal, never a pick-one guess
-// No argument on POST/PUT/PATCH is a usage error: with nothing to send the SDK
-// still fires the request and the 2xx comes back (see requestBody).
+//   -f file + inline refused: two payload sources, no silent precedence
+//   -f file          the file's OWN BYTES are the body (an array document stays an
+//                    array); a scalar document is refused, and -f on GET/DELETE is a
+//                    refusal because a body has nowhere to go on that verb
+// GET/DELETE keys stay query params. No argument on POST/PUT/PATCH is a usage
+// error: with nothing to send the SDK still fires the request and the 2xx comes
+// back (see requestBody).
 // Named endpoints (`f fj call`) keep the SDK's flat options shape (path/query).
 
 import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -475,36 +481,54 @@ function splitParams(obj, urlTemplate) {
 /**
  * The { query, body, ctype } a raw `<METHOD> <path> [json]` call should send.
  *
- * A flat key on a body-taking verb is a FIELD, not a query param, and this line
- * is the whole fix. The old code handed every non-"body" key to the SDK as a
- * query param, and the reason that is wrong is measurable rather than stylistic:
- * this instance applies a query string to a PATCH. `PATCH …/issues/474?title=X`
- * with an EMPTY body returned 201 and renamed the issue (verified with curl, so
- * with no fj in the path). So the old reading wrote the change by accident, over
- * a transport whose own docs say a body may be silently absent -- a write whose
- * correctness depends on a side effect of the wrong transport is not a contract.
- * `{"title":"x"}` now goes out as `title=x` in the BODY, form-encoded, which this
- * instance also accepts (201, title applied) and which is what the caller meant.
+ * THE CONTRACT (item 120, kenny, 2026-12-12): on a body-taking verb the payload
+ * goes out as `application/json`, and it goes out as the CALLER'S BYTES. The
+ * content type is never chosen from the payload's shape any more -- that choice
+ * was the bug this function kept having to document, and it is gone.
  *
- * `{"body":X}` is unchanged and still wins, because that is the documented shape
- * and because a comment route's payload legitimately IS `{"body":"text"}` (that
- * call creates a comment on the live instance; sent to the same route as bare
- * JSON, the identical text is rejected -- "json: cannot unmarshal string into
- * structs.CreateIssueCommentOption"). So the encoding follows the payload's
- * shape: an object body is JSON, a scalar body is the form pair that works.
+ * WHAT WAS HERE BEFORE, and why it lost. `{"title":"x"}` used to go out form-
+ * encoded as `title=x`, because a *previous* rule decided the encoding by
+ * inspecting whether the payload was an object or a scalar (objects as JSON,
+ * scalars as the `body=` form pair). Both halves of that came from measurements
+ * on the live instance, and the measurements were not wrong:
+ *   - a flat key as a QUERY param wrote by accident (this instance applies
+ *     `?title=X` with an empty body: 201, issue renamed, verified with curl), so
+ *     moving flat keys into the body was right and stays right;
+ *   - `POST …/comments '{"body":"text"}'` is answered 422 when the identical text
+ *     is sent as a bare JSON string ("json: cannot unmarshal string into
+ *     structs.CreateIssueCommentOption"), which is what the shape rule was for.
+ * But a rule that guesses the transport from the payload's shape has to keep
+ * growing exceptions, and each exception is a caller's payload travelling in a
+ * shape they did not write. The decision is to stop guessing: shape picks nothing,
+ * `application/json` is the wire contract, and the caller's document is what
+ * rides it. `{"title":"x"}` now goes out as exactly those bytes with exactly that
+ * content type.
  *
- * Mixing a "body" key with other keys on a body-taking verb is a refusal. Those
- * extra keys cannot be query params (this instance would apply them as fields)
- * and cannot be body fields (the caller named a body). Any guess picks one and
- * is a silent drop with a new name, so fj says which keys it has and stops.
- * Likewise POST/PUT/PATCH with no argument at all: the SDK fires the request
- * anyway (getValidRequestBody() in dist/client/index.js turns an empty body into
- * no body) and the instance answers 201 having changed nothing -- exit 0, object
- * unchanged, the exact lie this uck exists to stop.
+ * The part of the old rule that survives is the part that was never about
+ * encoding: `{"body":X}` is still the payload and is still never unwrapped (a
+ * comment's payload legitimately IS `{"body":"text"}`, and a wrapper that
+ * unwraps one key eventually unwraps the wrong call), and `body` plus other keys
+ * is still a refusal -- those keys cannot be query params (this instance applies
+ * them as fields) and cannot be fields (the caller named a body), so any guess is
+ * a silent drop with a new name.
+ *
+ * NO ROUTE IS FORM-ENCODED ANYMORE. There is deliberately no list of routes that
+ * get `application/x-www-form-urlencoded`: if a route ever turns out to reject
+ * JSON, that is a named exception with its own test and its own paragraph here,
+ * not a return to shape-based encoding. `FLAT_BODY_ROUTES` below is NOT such an
+ * exception -- it does not change the encoding, it refuses a nested `{"body":{…}}`
+ * on a route that would answer `[Do]: Required`.
+ *
+ * Also refused, because "no body" must never be sent silently on a write: an
+ * argument that is not a JSON object (see `rejectNonObjectBody`), and POST/PUT/
+ * PATCH with nothing at all (the SDK fires the request anyway --
+ * getValidRequestBody() in dist/client/index.js turns an empty body into no body
+ * -- and the instance answers 201 having changed nothing: exit 0, object
+ * unchanged, the exact lie this uck exists to stop).
  *
  * The content type is stated, never inferred. axios guesses application/json for
- * object data, and that guess is what made the documented shape work at all, but
- * it is a guess three packages away from the payload it is guessing about.
+ * object data and form-encodes a string, and both guesses are made three packages
+ * away from the payload they are guessing about.
  */
 const BODY_VERBS = new Set(["POST", "PUT", "PATCH"]);
 // The raw routes whose payload is a flat field rather than a `body` object.
@@ -518,28 +542,149 @@ const BODY_VERBS = new Set(["POST", "PUT", "PATCH"]);
 const FLAT_BODY_ROUTES = [/\/pulls\/\d+\/merge$/];
 const isFlatBodyRoute = (url) => FLAT_BODY_ROUTES.some((re) => re.test(url.split("?")[0]));
 
-// The one marker fj puts on its OWN side of the argument boundary: it says
-// "this param object arrived as a whole JSON document (a -f file), so the
-// document IS the body". It is stripped by rawRequest() before anything reaches
-// the client, so it never rides the wire; requestBody() never sees it because
-// the raw route consults rawRequest() first.
+// The two markers fj puts on its OWN side of the argument boundary. ARG_OBJECT
+// says "this param object arrived as a whole JSON document (a -f file), so the
+// document IS the body"; ARG_RAW_JSON carries the document's OWN TEXT when its top
+// level is not an object (an array), because no param object can hold such a
+// document: spreading [x] into {} yields {"0":x}, which is a different document on
+// the wire. Both are stripped before anything reaches the client, so neither ever
+// rides the wire.
 const ARG_OBJECT = "__fjArgObject";
+const ARG_RAW_JSON = "__fjArgRawJson";
+const MARKER_KEYS = [ARG_OBJECT, ARG_RAW_JSON];
 
-const FORM = "application/x-www-form-urlencoded";
 const JSON_CT = "application/json";
 
+/** Refuse a raw write whose payload is not a JSON OBJECT -- the ARGUMENT case.
+ *
+ * An argument is the caller's whole document, so a scalar or an array in it is a
+ * shape error: fj sends `application/json` and will not re-encode the value into a
+ * form pair or an object "field" to make a request out of it, and it will not send
+ * nothing either (that is how a 201-with-no-write gets reported as a success).
+ *
+ * A `body` KEY holding a scalar is NOT this refusal -- see `bodyFieldToDocument`.
+ */
+function rejectNonObjectBody(rawMethod, rawUrl, value) {
+  err(
+    `${rawMethod} ${rawUrl || "<path>"} was given an argument that is not a JSON object: ${describeValue(value)}.\n` +
+      "  fj sends a write body as application/json, so the document has to be a JSON object for\n" +
+      "  fj to state that content type honestly. It will not re-encode a scalar or an array into\n" +
+      "  something else and hope the route reads it -- that is how a payload silently arrives as\n" +
+      "  a shape the caller never wrote. Sending nothing is also refused (see below), so a call\n" +
+      "  that would have gone out bodiless cannot end up looking like it worked.\n" +
+      `  f fj ${rawMethod} ${rawUrl || "repos/<owner>/<repo>/issues/<n>"} '{"title":"new title"}'\n` +
+      `  f fj ${rawMethod} ${rawUrl || "repos/<owner>/<repo>/issues/<n>"} -f /path/to/payload.json\n` +
+      "  (a file whose document is a scalar is refused too, with the file named)",
+  );
+}
+
+/** A `body` key that holds a scalar or an array, promoted to the document it names.
+ *
+ * NOT a guess at the payload: the caller named the field, so `{ field: value }` is
+ * the same document, and it is the only way that value can be sent under the item-120
+ * contract at all -- a JSON content type cannot be stated over a bare scalar.
+ *
+ * THE MEASUREMENT THAT SAYS THIS IS RIGHT, and the reason it is a promotion of a
+ * NAMED field rather than a shape guess about the whole argument: on
+ * forgejo.kensand.net, POST /repos/kensand.net/607-infrastructure/issues/474/comments
+ * answered
+ *   {"body":"text"}  as application/x-www-form-urlencoded  -> 201, comment created
+ *   {"body":"text"}  as application/json                   -> 422 cannot unmarshal string into object
+ *   "text"           as application/json                   -> 422 same words
+ *   {"body":"text"}  as a form pair over a NON-comment route -> 422 on that route
+ * So the comment route reads `body` as a FIELD, not as "the payload". Serialising
+ * the named field as JSON is the encoding-independent way to say the same thing: it
+ * reaches the comment route as the field it wants, and it is refused by a route that
+ * does not read that field -- which is a visible 422 for a caller who aimed a comment
+ * payload at the wrong path, not a silent form-encoded write.
+ */
+function bodyFieldToDocument(value) {
+  return { body: value };
+}
+
+/** A JSON object (not an array, not null) -- the only shape the raw path serialises
+ *  as a document of its own. */
+const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+const describeValue = (v) => {
+  const shown = typeof v === "string" ? v : JSON.stringify(v);
+  const kind = Array.isArray(v) ? "an array" : v === null ? "null" : typeof v;
+  return `a JSON ${kind}${shown === undefined ? "" : ": " + String(shown).slice(0, 60)}`;
+};
+
+/** Refuse a caller document that carries one of fj's internal marker keys.
+ *
+ * Called at the two places where a CALLER's document is parsed (the inline argument on
+ * the raw path, and the contents of a -f file), never on the wrapper fj builds
+ * afterwards -- so what it sees is always the caller's own keys. Refusing beats both
+ * alternatives: sending the key hands the route a field nobody named, and stripping it
+ * silently sends a body that is not the document the caller wrote.
+ */
+function rejectMarkerKeys(document, where, rawMethod, rawUrl) {
+  if (document === null || typeof document !== "object") return;
+  const found = MARKER_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(document, k));
+  if (!found.length) return;
+  err(
+    `${where} contains the key${found.length > 1 ? "s" : ""} ${found.map((k) => `"${k}"`).join(", ")}, which ${found.length > 1 ? "are" : "is"} a name${found.length > 1 ? "s" : ""} fj uses internally\n` +
+      "  to mark a document read with -f. fj will not send it (the route would receive a field nobody\n" +
+      "  named) and will not strip it either (the body would not be the document you wrote).\n" +
+      `  Rename the key, or build the payload with jq so it does not appear: f fj ${rawMethod} ${rawUrl || "repos/<owner>/<repo>/issues/<n>"} …`,
+  );
+}
+
 function requestBody(params, rawMethod, rawUrl = "") {
-  // A document that arrived whole (a -f file) is the body, verbatim, on any
-  // verb that has one. This is the ONLY place the marker is interpreted.
-  if (params[ARG_OBJECT] === true) {
+  // Strip fj's own argument markers. They are never allowed to reach the wire, and
+  // they are never part of the caller's document: a file that happens to carry a key
+  // named "__fjArgObject" must not be mistaken for a -f document, so the markers
+  // always sit on a wrapper (see the -f branch) and are always removed here.
+  const markerValue = (name) => {
+    const v = params[name];
+    return typeof v === "string" ? v : undefined;
+  };
+  // A caller's document that carries one of fj's marker keys is refused at the parse
+  // site (rejectMarkerKeys, in the raw branch), so by here the markers are fj's own.
+  const withoutMarkers = (obj) => {
+    const copy = { ...obj };
+    delete copy[ARG_OBJECT];
+    delete copy[ARG_RAW_JSON];
+    return copy;
+  };
+  const rawText = markerValue(ARG_RAW_JSON);
+  // The marker is fj's and is only ever set by the -f branch, so it is read from an
+  // OWN, NON-INHERITED property: an object made with `Object.create(params)` (or any
+  // other inherited prototype chain) must not be able to claim it. A caller's inline
+  // document that carries a key of its own named "__fjArgObject" is still just a key
+  // in that document -- it reaches the wire, and it does not switch fj into
+  // "the document arrived whole" mode, which would drop the marker handling below.
+  const documentArrivedWhole =
+    Object.prototype.hasOwnProperty.call(params, ARG_OBJECT) && params[ARG_OBJECT] === true;
+  if (documentArrivedWhole) {
     if (!BODY_VERBS.has(rawMethod)) {
-      const rest = { ...params };
-      delete rest[ARG_OBJECT];
-      return { query: rest, body: undefined, ctype: undefined };
+      // No payload to route on this verb, and a document read from a file is NOT a
+      // set of query params -- forwarding it would put the marker names and the
+      // document's text in the URL. A file argument on GET/DELETE is a refusal.
+      err(
+        `${rawMethod} ${rawUrl || "<path>"} cannot take a -f document: ${rawMethod} has no request body, so the\n` +
+          "  file's bytes have nowhere to go. fj will not turn a payload into query parameters (this\n" +
+          "  instance applies a query string to a write as if it were fields, and on a GET it simply\n" +
+          "  shows up in the URL). Put the filter in the path as a query string you wrote yourself.\n" +
+          `  f fj ${rawMethod} ${rawUrl || "repos/<owner>/<repo>/issues"}?state=open\n` +
+          "  (a file is for POST/PUT/PATCH: f fj POST … -f payload.json)",
+      );
     }
-    const body = { ...params };
-    delete body[ARG_OBJECT];
-    return { query: {}, body, ctype: JSON_CT };
+    // A document that arrived whole (a -f file) is the body, verbatim. When its text
+    // is available that text IS the body: this is NOT an encoding shortcut. The
+    // client serialises a string body as-is once the content type is stated (axios'
+    // transformRequest only stringifies an OBJECT payload), so the file's bytes reach
+    // the wire instead of a re-serialisation of what fj parsed from them. Parsing
+    // happens only to refuse what fj cannot describe as application/json; it is never
+    // the transport. A JSON.stringify round-trip is not harmless -- it rewrites
+    // unicode escapes, collapses whitespace and rewrites numbers (1000000.30000000004
+    // came out as 1000000.3 against a fixture file, measured).
+    if (rawText !== undefined) {
+      return { query: {}, body: rawText, ctype: JSON_CT };
+    }
+    return { query: {}, body: withoutMarkers(params), ctype: JSON_CT };
   }
   const keys = Object.keys(params).filter((k) => k !== "body");
   if (!BODY_VERBS.has(rawMethod)) {
@@ -564,12 +709,12 @@ function requestBody(params, rawMethod, rawUrl = "") {
     );
   }
   if (params.body === undefined) {
-    // Flat keys are fields. Form-encoded, so a non-string value is sent as its
-    // JSON text rather than flattened into something the server reads differently.
-    const body = keys
-      .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(typeof params[k] === "string" ? params[k] : JSON.stringify(params[k]))}`)
-      .join("&");
-    return { query: {}, body, ctype: FORM };
+    // Flat keys ARE the payload: the caller's object, re-serialised as JSON by
+    // the client, with nothing renamed, stringified-into-a-string, or flattened
+    // into form pairs. This is the branch the item-120 decision is about -- the
+    // shape of the payload no longer picks the encoding. fj's own markers are gone
+    // before it gets here; this is the caller's document and nothing else.
+    return { query: {}, body: withoutMarkers(params), ctype: JSON_CT };
   }
   if (keys.length) {
     err(
@@ -592,12 +737,14 @@ function requestBody(params, rawMethod, rawUrl = "") {
     );
   }
   const body = params.body;
-  if (typeof body === "object" && !Array.isArray(body)) {
+  if (isPlainObject(body)) {
     return { query: {}, body, ctype: JSON_CT };
   }
-  // A comment/issue body is a plain string; that route wants the form pair.
-  const text = typeof body === "string" ? body : JSON.stringify(body);
-  return { query: {}, body: `body=${encodeURIComponent(text)}`, ctype: FORM };
+  // A scalar or an array held under "body" becomes THAT NAMED FIELD in a JSON
+  // document (see bodyFieldToDocument): the caller named the field, so this is a
+  // re-statement of the same document under the one content type the contract has,
+  // not a guess at what the payload meant.
+  return { query: {}, body: bodyFieldToDocument(body), ctype: JSON_CT };
 }
 
 // ---- output ----
@@ -947,10 +1094,13 @@ function usage() {
     "  ls [query]               list/search endpoints (491)\n" +
     "  call <name> [json]       call a named endpoint; json = {key:val,..., body:{...}}\n" +
     "  call <name> -f file      read params from file\n" +
-    "  <METHOD> <path> [json]   raw call; on POST/PUT/PATCH the json IS the body\n" +
+    "  <METHOD> <path> [json]   raw call; on POST/PUT/PATCH the json IS the body,\n" +
+    "                           sent as application/json (never form-encoded):\n" +
     "                           e.g. PATCH repos/o/r/issues/1 '{\"title\":\"x\"}'\n" +
     "                           flat-body routes take the field at the top level:\n" +
     "                           POST repos/o/r/pulls/1/merge '{\"Do\":\"merge\"}'\n" +
+    "                           raw -f reads a FILE as the body verbatim; -f and an\n" +
+    "                           inline json together are refused (two payloads)\n" +
     "  whoami                   userGetCurrent (needs auth)\n" +
     "  version                  getVersion (no auth)\n" +
     "  urls                     show resolved base url + token source\n" +
@@ -1960,11 +2110,15 @@ export function register(_ctx) {
         //        absent." The file's bytes never reached a parser, so a caller
         //        who used the most shell-proof form got a refusal that named an
         //        argument they had not tried to pass.
-        // The file is parsed strictly and handed to main's requestBody() as
-        // params.body, so NOTHING about encoding changes here: an object body
-        // still goes out as application/json, a string "body" still goes out as
-        // the form pair the comment endpoint needs. Strict-or-refuse, because a
-        // wrapper that guesses at a payload is a wrapper that drops one.
+        // The file is parsed strictly and IS the body, verbatim, under the
+        // ARG_OBJECT marker -- so it goes out as application/json whatever its
+        // top-level shape. An array document stays an array on the wire (a flat
+        // object is what gets the marker; spreading an array into an object would
+        // turn [ {...} ] into {"0":{...}}, which is a re-encoding of the caller's
+        // bytes and exactly what -f was added to prevent). A scalar document is
+        // refused: fj cannot state application/json over a lone number and call it
+        // a payload. Strict-or-refuse, because a wrapper that guesses at a payload
+        // is a wrapper that drops one.
         const fiRaw = rest.indexOf("-f");
         if (fiRaw !== -1) {
           const file = rest[fiRaw + 1];
@@ -1975,19 +2129,104 @@ export function register(_ctx) {
           let parsed;
           try { parsed = JSON.parse(rawTxt); }
           catch (e) { err("" + file + " is not valid JSON: " + e.message); }
-          params = ensureJsonObject(parsed, file);
-          params[ARG_OBJECT] = true; // a file's object IS the body, whole and verbatim
+          // The marker keys live on a wrapper, never inside the caller's object:
+          // a document with a key of its own named "__fjArgObject" must not read
+          // as a -f document to requestBody().
+          //
+          // The document's TEXT is what is forwarded, so no fj code path can put a
+          // re-serialised version of a file on the wire: keys are dropped by a
+          // JSON.stringify round-trip and a duplicate key takes the last value, so
+          // parsing must never be the transport. Non-object documents stay strict
+          // (a scalar cannot be described as application/json), and an array is
+          // validated as JSON before its bytes are forwarded.
+          const document = parsed;
+          rejectMarkerKeys(document, file, method, rawUrl);
+          if (Array.isArray(document) || isPlainObject(document)) {
+            // object or array: the file's own text is the body
+            params = { [ARG_RAW_JSON]: rawTxt, [ARG_OBJECT]: true };
+          } else {
+            err(
+              file + " is not a JSON object or array: " + describeValue(parsed) + ".\n" +
+                "  -f means \"this document is the request body\", and a scalar document cannot be\n" +
+                "  sent as application/json without re-encoding it into a shape the file does not have.\n" +
+                "  Wrap it in the field the route reads: '{\"<field>\": " + JSON.stringify(parsed) + "}'",
+            );
+          }
           rest.splice(fiRaw, 2);
         }
-        const maybeJson = rest[1];
-        if (maybeJson && maybeJson.trim().startsWith("{")) {
-          params = parseJsonArg(maybeJson);
-        } else {
-          // Same key=value fallback the named-endpoint path uses, so a raw call
-          // does not silently drop its arguments when they are not one JSON arg.
-          for (const tok of rest.slice(1)) {
+        // A document that is not a JSON object is refused on a write verb rather
+        // than sent bodiless (item 120 residual #1). No-op for GET/HEAD/DELETE,
+        // whose keys stay query params, and for a document that IS an object.
+        const rejectNonObject = (value) => {
+          if (params[ARG_OBJECT] === true) return; // a -f document is already validated
+          if (!BODY_VERBS.has(method)) return;
+          if (isPlainObject(value)) return;
+          rejectNonObjectBody(method, rawUrl, value);
+        };
+        // A second payload source alongside -f is refused, never resolved by
+        // precedence (item 120 residual #2, see the -f block above).
+        const inlineToken = rest[1];
+        if (params[ARG_OBJECT] === true && inlineToken !== undefined) {
+          err(
+            `-f <file> AND the inline argument ${JSON.stringify(inlineToken)} both name a payload, so fj sends\n` +
+              "  neither. A precedence here is silent by construction: -f exists precisely because a file's\n" +
+              "  bytes must reach the wire untouched, so whichever one the code picked, the other would have\n" +
+              "  been dropped from a write and the response would have looked the same either way.\n" +
+              `  f fj ${method} ${rawUrl} -f /path/to/payload.json      # the file wins by being the only source\n` +
+              `  f fj ${method} ${rawUrl} '{"title":"new title"}'        # inline wins by being the only source\n` +
+              "  (to send a file's contents as one field, put that field in the document itself)",
+          );
+        }
+        const argTokens = rest.slice(1).filter((t) => !String(t).startsWith("-"));
+        // The FIRST argument token decides which argument form this is, and the rule is
+        // about the token's SHAPE, not about whether it parses:
+        //   key=value ....... the #33 form (every shell mangles a JSON arg, so this is the
+        //                     one that survives them); every token is parsed as a pair
+        //   anything else ... one JSON document, and exactly one verdict for it
+        // Deciding on shape is what closes residual #1: the old code decided on
+        // `startsWith("{")`, so a double-encoded payload ('"{"a":1}"') read as a document,
+        // JSON.parse handed back a STRING, and the string was dropped -- the write went out
+        // with no body and the instance answered 201 over the unchanged object.
+        const firstArg = argTokens[0];
+        const isPair = (t) => {
+          const eq = String(t).indexOf("=");
+          return eq > 0;
+        };
+        const maybeJson = firstArg;
+        let inlineParsed;
+        if (maybeJson !== undefined && !isPair(maybeJson) && String(maybeJson).trim() !== "") {
+          try { inlineParsed = JSON.parse(maybeJson); } catch { inlineParsed = undefined; }
+        }
+        if (firstArg !== undefined && !isPair(firstArg)) {
+          if (inlineParsed === undefined) {
+            // Not a pair and not JSON: it used to be dropped and the call sent anyway.
+            rejectNonObject(maybeJson);
+          } else if (!isPlainObject(inlineParsed)) {
+            rejectNonObject(inlineParsed);
+          } else {
+            rejectMarkerKeys(inlineParsed, "the json argument", method, rawUrl);
+            params = inlineParsed;
+          }
+        } else if (firstArg !== undefined) {
+          // The #33 key=value form. Same shape the named-endpoint path parses, so a raw
+          // call does not silently drop its arguments when they are not one JSON arg.
+          // Under the item-120 contract the pairs become a JSON OBJECT, so what changes is
+          // only the encoding: `title=x other=2` ships as {"title":"x","other":2}.
+          for (const tok of argTokens) {
             const eq = tok.indexOf("=");
-            if (eq <= 0) continue;
+            if (eq <= 0) {
+              // A token that is not a pair, in the pair form, after a first token that IS
+              // a pair. It used to be dropped while its siblings went out -- a body with
+              // half its fields missing and a 2xx over the top, which is residual #1 with
+              // the volume turned down.
+              err(
+                `${method} ${rawUrl} was given ${JSON.stringify(tok)}, which is not key=value, alongside\n` +
+                  "  key=value arguments. fj refuses rather than dropping it: a body that silently lost\n" +
+                  "  a field still gets a 2xx, so nothing downstream could have told.\n" +
+                  `  f fj ${method} ${rawUrl} title='new title' milestone=3\n` +
+                  `  f fj ${method} ${rawUrl} '{"title":"new title","milestone":3}'`,
+              );
+            }
             const raw = tok.slice(eq + 1);
             let v = raw;
             if (raw !== "" && /^[[{\d-]|^(true|false|null)$/.test(raw)) {
