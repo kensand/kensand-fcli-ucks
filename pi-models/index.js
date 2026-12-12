@@ -62,6 +62,14 @@ export function register(_ctx) {
         // changed meaning once (redaction went 0 -> 5 upstream) for reasons that have
         // nothing to do with whether the cred exists.
         let cred = false;
+        // EXISTENCE, asked of `has` -- never of a bare `f creds get`. A bare `get` is a
+        // VALUE command, and using its exit code as an existence test silently couples
+        // this status line to redaction policy: while a redacted read exited 0 this line
+        // read "set" by accident, and once redaction exits non-zero (fclidev/fcli-ucks
+        // PR #19 makes it exit 5, and it already exits 1/3/4 for missing/locked/degraded)
+        // the same line reads "missing" for a credential that is present and healthy.
+        // `has` answers the question actually being asked: 0 exists, 1 absent, and it
+        // prints only name + source, so it cannot leak a value into this line either.
         try {
           execSync(`f creds has ${CRED}`, { stdio: "ignore" });
           cred = true;

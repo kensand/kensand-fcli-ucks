@@ -536,12 +536,16 @@ export function register(_ctx) {
             });
             c.on("error", () => finish("unreachable"));
           });
-          // REDACTION SHAPE — `f creds get` REDACTS BY DEFAULT: it prints a fixed
-          // placeholder (`[redacted — pass --secrets to reveal]`: 37 CHARACTERS but 39 BYTES,
-          // because the em-dash is 3 bytes) and exits 0
-          // whether or not the subject is a secret. Measured on this box: plain
-          // `f creds get <cred> | wc -c` answers **37 for every cred**, so a "how many
-          // bytes does this cred yield" check measures the WRAPPER, never the value. The
+          // REDACTION SHAPE — `f creds get` REDACTS BY DEFAULT, and the SHAPE OF THAT
+          // REDACTION CHANGED. It used to print a fixed placeholder (`[redacted — pass
+          // --secrets to reveal]`: 37 CHARACTERS but 39 BYTES, because the em-dash is 3
+          // bytes) and exit 0 whether or not the subject was a secret. Measured on this box
+          // at the time: plain `f creds get <cred> | wc -c` answered **37 for every cred**,
+          // so a "how many bytes does this cred yield" check measured the WRAPPER, never the
+          // value. As of fclidev/fcli-ucks PR #19 a redacted read prints NOTHING on stdout
+          // and exits 5, so `wc -c` answers 0 and the placeholder is a RETIRED shape that
+          // only older builds still emit — keep detecting it, because that is exactly what a
+          // regression back to the old contract looks like. The
           // class has real damage behind it: `f creds get X | f creds set X` once stored
           // that placeholder as a live credential, and every consumer then died with a
           // ByteString error on code 8212 (the em-dash). `--secrets` DOES reveal the value
@@ -618,53 +622,115 @@ export function register(_ctx) {
                   "surface is healthy (an empty target list is a broken probe, not a pass)",
               });
             } else {
-              // One BARE argv per name (what a script pipes) plus the socket verdict for
-              // the same key. Never print a value: shape and length only. This is the one
-              // intentional bare `f creds get` in the bucket — test/creds-redaction-not-a-
-              // value.test.mjs allows exactly this, because observing the un-secrets'd
-              // shape is the measurement; adding --secrets here would delete the thing
-              // this gate exists to look at.
+              // One BARE argv per name (what a script pipes), plus two INDEPENDENT verdicts
+              // for the same key: `f creds has` (does the CLI itself say it exists?) and the
+              // daemon socket (does the store actually hold it?). Never print a value: shape
+              // and length only.
+              //
+              // WHY `has` IS PROBEDED AT ALL, and why bare `get` is no longer the only
+              // signal here. The placeholder this gate used to detect is GONE: a redacted
+              // read now prints NOTHING and exits non-zero (fclidev/fcli-ucks PR #19 --
+              // exit 5 for redacted, and 1/3/4 for missing/locked/degraded before it).
+              // Left as it was, this whole block could not fire again: `placeholder` never
+              // matches an empty string, and `contradicted` requires `out.length > 0`, so
+              // BOTH rows would go permanently silent on a changed box -- a detector that
+              // can only report the retired defect is worse than none, because it reads as
+              // "checked, healthy". Worse, the old INFO row asserted "bare `f creds get`
+              // ... and exit 0"; that sentence is now FALSE, and the shape it told callers
+              // to expect no longer exists. So the gate is re-anchored on the CONTRACT that
+              // replaced it: a bare `get` on a credential that EXISTS must produce NO stdout
+              // and a non-zero code. If a regression ever prints the placeholder on stdout
+              // again, or exits 0 without --secrets, that is exactly what `leaked` catches.
               const got = await Promise.all(
                 localNames.map(async (n) => {
                   let out = "";
+                  let rc = null;
                   try {
-                    out = (
-                      await run("f", ["creds", "get", n], {
-                        timeout: 20000,
-                        encoding: "utf8",
-                      })
-                    ).stdout;
+                    const r = await run("f", ["creds", "get", n], {
+                      timeout: 20000,
+                      encoding: "utf8",
+                    });
+                    out = r.stdout;
+                    rc = 0;
                   } catch (e) {
                     out = (e && e.stdout) || "";
+                    rc = (e && typeof e.code === "number") ? e.code : null;
+                  }
+                  // Independent existence verdict from the CLI's own existence verb.
+                  let has = null;
+                  try {
+                    await run("f", ["creds", "has", n], { stdio: "ignore", timeout: 20000 });
+                    has = true;
+                  } catch {
+                    has = false;
                   }
                   return {
                     n,
+                    rc,
+                    has,
                     out: (out || "").replace(/\r?\n$/, ""),
                     sock: await askSocket(n),
                   };
                 }),
               );
-              const placeholder = got.filter((g) => /^\[redacted/.test(g.out));
-              if (placeholder.length) {
+              // LEAK / REGRESSION: the retired placeholder, or any value-shaped output, on
+              // a bare `get`; or a bare `get` that SUCCEEDS on a cred the CLI says exists
+              // (exit 0 without `--secrets` is the defect, not the contract).
+              const leaked = got.filter(
+                (g) =>
+                  /^\[redacted/.test(g.out) ||
+                  (g.has && g.rc === 0) ||
+                  (g.sock === "resolves" &&
+                    g.out.length > 0 &&
+                    !/^\[redacted/.test(g.out)),
+              );
+              if (leaked.length) {
                 rows.push({
                   cmd: "creds-redaction",
-                  state: "INFO",
+                  state: "RISK",
                   detail:
-                    `${placeholder.length}/${got.length} local cred(s) print the ` +
-                    "`[redacted — pass --secrets to reveal]` placeholder on bare " +
-                    "`f creds get` and exit 0 (" +
-                    placeholder.map((g) => g.n).join(", ") +
-                    "). All of them RESOLVE on the socket, so nothing is broken — but do " +
-                    "NOT pipe the CLI output onward: it is 37 characters (39 bytes) of prose " +
-                    "with an em-dash (code 8212), and storing it yields a cred that resolves, " +
+                    `${leaked.length}/${got.length} local cred(s) let a bare ` +
+                    "`f creds get` (no --secrets) put something on stdout or exit 0 (" +
+                    leaked.map((g) => `${g.n}=rc${g.rc},${g.out.length}B`).join(", ") +
+                    "). A redacted read must print NOTHING on stdout and exit non-zero; " +
+                    "anything else is a value-shaped string that a caller will store as a " +
+                    "live credential. It is 37 characters (39 bytes) of prose with an " +
+                    "em-dash (code 8212), and storing it yields a cred that resolves, " +
                     "exits 0, then fails at the service. Use `--secrets`, or read the " +
                     "socket.",
                 });
               }
+              // FALSE-ABSENT: the store holds the value and the CLI's own existence verb
+              // agrees, yet the bare read exits non-zero with nothing on stdout. That is
+              // the NEW correct shape for REDACTED -- so this row is not a defect report on
+              // a healthy box, it is the record that a bare `get` cannot be used as an
+              // existence probe. It exists because `contradicted` used to be the only row
+              // that could see a redaction regression at all, and deleting it without a
+              // replacement would have left the surface unobserved.
+              const redactedOnly = got.filter(
+                (g) => g.has && g.out.length === 0 && g.rc !== null && g.rc !== 0,
+              );
+              if (redactedOnly.length) {
+                rows.push({
+                  cmd: "creds-redaction",
+                  state: "INFO",
+                  detail:
+                    `${redactedOnly.length}/${got.length} local cred(s) RESOLVE and ` +
+                    "`f creds has` says they EXIST, but a bare `f creds get` prints " +
+                    "nothing on stdout and exits non-zero (" +
+                    redactedOnly.map((g) => `${g.n}=rc${g.rc}`).join(", ") +
+                    "). This is the CONTRACT, not a fault -- redaction is exit 5, absent " +
+                    "is 1, locked is 3, degraded is 4. But it means a bare `get` is NOT an " +
+                    "existence probe: `$(f creds get X)` yields empty + non-zero for a " +
+                    "present, healthy credential, which reads as MISSING. Ask with " +
+                    "`f creds has <name>`, or pass `--secrets` for the value.",
+                });
+              }
               // CONTRADICTION: the store holds a value but the CLI hands back something
-              // that is neither the placeholder nor plausibly the secret. A SIZE check
-              // alone would miss a redaction regression (both sides short, non-empty), so
-              // compare CONTENT against the socket verdict.
+              // that is neither a clean redaction nor plausibly the secret -- a short, non-
+              // empty string that is not the known placeholder. A SIZE check alone would
+              // miss a redaction regression (both sides short, non-empty), so compare
+              // CONTENT against the socket verdict.
               const contradicted = got.filter(
                 (g) =>
                   g.sock === "resolves" &&
