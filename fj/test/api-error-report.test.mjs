@@ -264,11 +264,31 @@ test("--help names the flat-body verbs", async () => {
 
 // The rest of the surface keeps the payload semantics that already work: a comment's
 // payload IS `{"body":"text"}`, and the flat-body rule must not start unwrapping it.
-test("the flat-body rule leaves the comment shape alone", async () => {
+//
+// Item 120 changed the TRANSPORT, not the shape: this file used to pin the comment
+// call's bytes as the form pair `body=nice%20work`. Under the decision ("switch to
+// application/json") a scalar HELD UNDER `body` is refused rather than re-encoded, so
+// the case that survives is the one where the whole document is the payload — which
+// is also the case that creates a comment on the live instance, and it is asserted
+// here with the document `{"body":"nice work"}` (a `body` FIELD holding the text).
+test("the flat-body rule ships a comment document as JSON", async () => {
   const r = await fj(["POST", "repos/my/repo/issues/9/comments", '{"body":"nice work"}']);
   assert.equal(r.requests.length, 1, `the comment call was refused: ${r.err}`);
-  assert.equal(r.requests[0].body, "body=nice%20work", `form body: ${JSON.stringify(r.requests[0].body)}`);
+  assert.match(r.requests[0].ctype, /application\/json/, `ctype: ${r.requests[0].ctype}`);
+  assert.deepEqual(
+    JSON.parse(r.requests[0].body),
+    { body: "nice work" },
+    `the document did not survive: ${JSON.stringify(r.requests[0].body)}`,
+  );
   assert.equal(r.code, 0, `exit ${r.code}; stderr: ${r.err}`);
+});
+
+// …and the scalar-held-under-"body" shape that used to be form-encoded is a refusal,
+// so this file cannot keep green by asserting nothing about it.
+test("a scalar under \"body\" is refused, not form-encoded (item 120)", async () => {
+  const r = await fj(["POST", "repos/my/repo/issues/9/comments", '{"body":{"unused":1},"extra":2}']);
+  assert.equal(r.requests.length, 0, `a guessed body went out: ${JSON.stringify(r.requests)}`);
+  assert.notEqual(r.code, 0, `exit 0 over a shape fj could not place; stderr: ${r.err}`);
 });
 
 test("the flat-body rule leaves a nested body on issues alone", async () => {
