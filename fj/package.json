@@ -9,5 +9,9 @@
   "keywords": [
     "fcli-uck"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-reporter=tap test/",
+    "test:suite": "node --test-reporter=tap --test suite-gate/"
+  }
 }
