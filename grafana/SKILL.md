@@ -17,8 +17,9 @@ Grafana at `https://grafana.kensand.net` from the CLI. Token comes from the
 
 Store once: `f creds set grafana-token <token>` (or pipe it: `f vaultwarden get
 grafana-token --secrets | head -c -1 | f creds set grafana-token --force`).
-Note `f creds get` **redacts by default** — it prints a placeholder, not the
-secret, so `f creds get X | f creds set X` stores the placeholder.
+Note `f creds get` **redacts by default** — a redacted read prints **nothing on
+stdout** (stdout is empty) and **exits 5**, so `--secrets` is the only way to get bytes, and
+`f creds has <name>` is how you ask whether a name exists without wanting its value.
 Overrides: `--url` / `--token` flags, `GRAFANA_URL` / `GRAFANA_TOKEN` env.
 Auth is `Authorization: Bearer <token>` (service-account keys, not API keys).
 

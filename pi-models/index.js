@@ -57,9 +57,13 @@ export function register(_ctx) {
         }
         // status
         const local = existsSync(target());
+        // `f creds has`, not `f creds get`: this only wants to know whether the cred is
+        // there. A `get` asks for bytes and then throws them away, and its exit code
+        // changed meaning once (redaction went 0 -> 5 upstream) for reasons that have
+        // nothing to do with whether the cred exists.
         let cred = false;
         try {
-          execSync(`f creds get ${CRED}`, { stdio: "ignore" });
+          execSync(`f creds has ${CRED}`, { stdio: "ignore" });
           cred = true;
         } catch {}
         console.log(`creds:${CRED} ${cred ? "set" : "missing"}; local ${local ? "present" : "absent"}`);

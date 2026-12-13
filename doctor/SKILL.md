@@ -155,14 +155,20 @@ There is no spec document for C0; it is enforced by tests —
 
 ## Redaction surface (`creds-redaction`) and proving a branch that needs a locked store
 
-The creds CLI **redacts by default**: bare `f creds get <name>` prints
-`[redacted — pass --secrets to reveal]` — 37 characters but **39 bytes**, because the em-dash
-is 3 bytes — and exits 0 whether or not the subject is a secret. So "how many bytes does this cred yield?" measures the wrapper, never the value — and
-`f creds get X | f creds set X` once stored that placeholder as a live credential, after which
-every consumer died on code 8212 (the em-dash). The gate probes a few local names **bare** (what
-a script pipes) and cross-checks each against the creds **socket**, which answers structurally.
+The creds CLI **redacts by default**: a bare `f creds get <name>` prints **nothing on
+stdout** (stdout is empty) and **exits 5** (5 = redacted: not 1 "no such cred", not 3
+"locked"); `--secrets` prints the value, and `f creds has <name>` is the verb that answers
+existence. The shape
+this gate was written against is retired but worth knowing, because a released core still
+ships it: bare `get` printed `[redacted — pass --secrets to reveal]` — 37 characters, **39
+bytes** (the em-dash is 3) — and exited 0. So "how many bytes does this cred yield?" measured
+the wrapper, never the value, and `f creds get X | f creds set X` stored that prose as a live
+credential, after which every consumer died on code 8212. `f doctor`'s own probe is the one
+place in this bucket that reads a `get` **bare** on purpose: observing what a script would
+pipe is the measurement, and adding `--secrets` there would delete the thing measured. Each
+name is cross-checked against the creds **socket**, which answers structurally.
 
-A row here is one of: `INFO` (they all print the placeholder — expected, nothing broken),
+A row here is one of: `INFO` (a bare `get` still prints the placeholder — an old core, nothing broken),
 `RISK` (a cred resolves on the socket but the CLI hands back a tiny non-placeholder string), or
 `FAIL` (**could not list local creds at all** — the gate did not run, which is never a pass).
 
