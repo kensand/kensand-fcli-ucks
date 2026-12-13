@@ -65,6 +65,9 @@ const C_FOLDER = "vaultwarden.folder";
 
 /** How long a mirrored value may sit before `f creds` re-asks the vault. */
 const MIRROR_TTL_SEC = 3600;
+/** A redacted read: the value resolved, --secrets was not passed. Not 1 (absent),
+ *  not 3 (locked) — a caller must be able to tell "you did not ask" from "not there". */
+const REDACTED_EXIT = 5;
 /** How long derived vault keys may be kept, so reads do not redo PBKDF2. */
 const KEY_CACHE_TTL_SEC = 8 * 3600;
 // Only used if the server omits expires_in. Vaultwarden's own access-token
@@ -1136,6 +1139,8 @@ const USAGE =
   "  test                              login, decrypt, report (changes nothing)\n" +
   "  list [--search <s>]               items + the cred names each can answer\n" +
   "  get <name> [--secrets]            resolve one cred (item name, host, or map key)\n" +
+  "                                    without --secrets: exit 5, EMPTY stdout, reason\n" +
+  "                                    on stderr — stdout is never a redacted value\n" +
   "  map <cred-name> '<Item::field>'   pin a cred name to an item/field\n" +
   "  unmap <cred-name>                 remove a map entry\n" +
   "  set-totp <name> <secret>          WRITE: store a TOTP secret on an item\n" +
@@ -1329,8 +1334,24 @@ async function main(argv) {
       const { items } = await openVault({ allowInsecureHttp: has("allow-insecure-http") });
       const res = findValue(name, items, cfg);
       if (res.value != null) {
-        if (has("secrets")) process.stdout.write(res.value + "\n");
-        else process.stdout.write(`[redacted — pass --secrets to reveal] via ${res.via} (${res.item.name}::${res.field})\n`);
+        if (has("secrets")) { process.stdout.write(res.value + "\n"); break; }
+        // A redacted read is a verdict, not a value: stdout stays empty. It used to
+        // print `[redacted — pass --secrets to reveal]`, 37 characters, and exit 0 —
+        // same channel, same code, plausible length as a real token. `$(...)` in a
+        // token position therefore swallowed prose and died later as a 401 that
+        // reads like "revoked". The value is `--secrets`, existence is `f creds has` (or
+        // `list --search`), and there is deliberately no middle answer.
+        process.stderr.write(
+          `f: REDACTED (no --secrets): '${name}' resolves (${res.via}: ${res.item.name}::${res.field}); the value is not printed.\n` +
+          // "resolves" is the token `f doctor`'s creds-redaction gate matches on
+          // (doctor/index.js: `g.sock === "resolves"`) for a value that is present in
+          // the store. A verdict that does not use it is invisible to that gate, so
+          // the tool a worker runs when a credential misbehaves would print no row.
+          `f: nothing went to stdout, so this is not a token — NOT missing, NOT revoked.\n` +
+          `  print it:  f vaultwarden get ${name} --secrets\n` +
+          `  exists?    f creds has ${name}\n`,
+        );
+        process.exitCode = REDACTED_EXIT;
         break;
       }
       if (res.ambiguous) {

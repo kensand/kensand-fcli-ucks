@@ -619,7 +619,11 @@ export function register(_ctx) {
               });
             } else {
               // One BARE argv per name (what a script pipes) plus the socket verdict for
-              // the same key. Never print a value: shape and length only.
+              // the same key. Never print a value: shape and length only. This is the one
+              // intentional bare `f creds get` in the bucket — test/creds-redaction-not-a-
+              // value.test.mjs allows exactly this, because observing the un-secrets'd
+              // shape is the measurement; adding --secrets here would delete the thing
+              // this gate exists to look at.
               const got = await Promise.all(
                 localNames.map(async (n) => {
                   let out = "";

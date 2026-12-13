@@ -140,6 +140,11 @@ f vaultwarden get 'My Item::username'
 f vaultwarden list --search git
 ```
 
+Neither `get` prints anything unless you ask for the value: without `--secrets` a
+resolved name is a **verdict**, not bytes — nothing on stdout, **exit 5**, the reason on
+stderr, so a bare read leaves stdout empty. `f creds has X` (or `list --search X`) is how
+you test existence. With `--secrets` you get the value and nothing else.
+
 Name forms: an item **name** (`My Item`), an item **id**, a **host** from an
 item's URIs (`github.com`), or a **map key** (see below). Append `::field` for
 anything but the password — `username`, `totp`, `note`, `uri`, `field:<name>`.
