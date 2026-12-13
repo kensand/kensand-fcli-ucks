@@ -68,8 +68,18 @@ f fj GET   repos/<org>/<repo>/issues            '{"state":"open"}'        # GET 
 - **`key=value` arguments still work on the raw path** (they exist because shells mangle
   JSON args) and now ship as the same JSON object: `title=a&b=c milestone=3` →
   `{"title":"a&b=c","milestone":3}`. Which argument form a call is, is decided by the first
-  token's **shape** (`k=v` or not) — never by whether a token happens to parse. A non-pair
-  token among pairs is a refusal rather than a silent drop.
+  token's **shape** — a token that opens with `{`, `[` or a quote is a JSON document, and only
+  a token that could be a field name (`name=value`) is a pair. Never by whether a token
+  happens to parse. A non-pair token among pairs is a refusal rather than a silent drop.
+- **A `=` in a payload is never a pair separator.** Base64 pads with `=`, so any `content` or
+  `sha` field whose plaintext length is not a multiple of 3 carries one, and a token that
+  opens with `{` but does not *parse* is a document that broke in transit — not a field name.
+  Reading it as one is how `f fj PUT …/contents/<path> '{"content":"<base64>"}'` committed an
+  **empty file** and printed a commit SHA (item 145): the field name became `{"content":"<b64`,
+  `content` was absent, and `UpdateFileOptions` does not require it. A document-shaped argument
+  that fails to parse is exit 1 with zero requests. **For file writes, prefer `-f payload.json`**
+  — a file's bytes cannot be mangled by a shell, and `-f` is what to reach for when a JSON
+  argument gets refused.
 - **An argument that is not a JSON object is refused on a write, and it never goes out
   bodiless.** `'"{"a":1}"'` (a double-encoded payload), `42`, `true`, `[1,2]`, and an
   argument that is not JSON at all used to end the argument parsing and be *dropped*, so the
