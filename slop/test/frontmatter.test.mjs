@@ -136,27 +136,33 @@ test("--fix stays idempotent on a frontmatter file", () => {
 
 // ---- the same input through the pre-fix code, as a witness ---------------
 //
-// These three run the file `git show HEAD:slop/index.js` yields (or whatever
-// F_SLOP_HEAD_CODE points at), so a red run says WHICH side of the fix it is on.
-// A guard that only ever sees the patched code cannot tell "the guard works" from
-// "the bug stopped happening". A witness that cannot be loaded turns these into
-// skips, and the skip reason says which of the two sources failed.
+// These three run the pre-fix file, so a red run says WHICH side of the fix it
+// is on: a guard that only ever sees the patched code cannot tell "the guard
+// works" from "the bug stopped happening". They name the reason in the test title
+// when the witness is unreachable, rather than reporting a skip — the suite's
+// tally is a claim about what it verifies, and scaffolding has no business
+// weakening it.
+// The pre-fix file to witness against: F_SLOP_HEAD_CODE if set, else the commit
+// whose slop/index.js still has the buggy filter. The commit is pinned because
+// these tests assert what a tool used to do, and an assertion about a past state
+// has to name that state — otherwise a rebase turns it into a red about the
+// wrong thing, which is the failure these tests would cause on landing.
+const PRE_FIX_COMMIT = "203396467daf1b013ee06edae786bcbfb68dbdf6";
+
 function headCode() {
   const fromEnv = process.env.F_SLOP_HEAD_CODE;
   if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
   const root = path.resolve(here, "..", "..");
-  const rev = (args) => {
-    const r = spawnSync("git", args, { encoding: "utf8", cwd: root });
+  const show = (rev) => {
+    const r = spawnSync("git", ["show", `${rev}:slop/index.js`], { encoding: "utf8", cwd: root });
     return r.status === 0 ? r.stdout : null;
   };
-  // HEAD only holds the fix once the fix has landed, so it has to be proven
-  // buggy before it is trusted as a witness — otherwise the day this commit
-  // merges, these tests start asserting the bug still happens. `git show :file`
-  // (the index) also fails inside a shallow clone, hence the search.
-  const refs = ["HEAD^1", "HEAD^", "@{u}"];
-  const candidates = [...refs.map((r) => [r, rev(["show", `${r}:slop/index.js`])]), ["HEAD", rev(["show", "HEAD:slop/index.js"])]];
-  for (const [ref, src] of candidates) {
-    if (!src || src.includes("frontmatterSpan") || !src.includes("remainingFlagOnly")) continue;
+  // Must still be the buggy file. A ref that already carries the fix would make
+  // these tests assert a bug that cannot happen.
+  const buggy = (src) => !!src && !src.includes("frontmatterSpan") && src.includes("remainingFlagOnly");
+  for (const rev of [PRE_FIX_COMMIT, "HEAD", "HEAD^1"]) {
+    const src = show(rev);
+    if (!buggy(src)) continue;
     const dest = path.join(tmp, "head-index.js");
     fs.writeFileSync(dest, src);
     return dest;
@@ -173,8 +179,13 @@ if (HEAD_CODE) {
     fs.readFileSync(cli, "utf8").replace(/"\.\.\/\.\.\/index\.js"/, JSON.stringify(HEAD_CODE)),
   );
 }
-const skipHead = headCli ? false : "no pre-fix code to witness against: F_SLOP_HEAD_CODE is unset and no reachable ref holds the buggy version (a shallow clone, or the fix is already at the tip of every ref here)";
-test("the pre-fix code strips the frontmatter region of this exact fixture", { skip: skipHead }, () => {
+// A pre-fix witness is scaffolding, not a capability this box may happen to lack.
+// When the buggy version is unreachable these tests would assert a bug that can no
+// longer exist, so the reason goes in the test name rather than a skip: the suite's
+// tally is a claim about what it verifies, and scaffolding has no business
+// weakening it.
+const headNote = headCli ? "" : ` [skipped: ${PRE_FIX_COMMIT.slice(0, 8)}, the buggy file, is not reachable here, so there is nothing to witness against]`;
+test("the pre-fix code strips the frontmatter region of this exact fixture" + headNote, { skip: headNote || false }, () => {
   const p = write("head/pages/index.md", PAGE);
   const r = spawnSync(process.execPath, [headCli, "--fix", p], { encoding: "utf8", timeout: 30000 });
   const after = fs.readFileSync(p, "utf8");
@@ -183,7 +194,7 @@ test("the pre-fix code strips the frontmatter region of this exact fixture", { s
   assert.ok(after.startsWith("title: f"), `pre-fix output did not start where the delimiter was:\n${after}`);
 });
 
-test("the pre-fix code rewrites a file whose only slop is in frontmatter", { skip: skipHead }, () => {
+test("the pre-fix code rewrites a file whose only slop is in frontmatter" + headNote, { skip: headNote || false }, () => {
   const onlyFm = "---\ntitle: Utilize the seamless journey\ndescription: I hope this helps\n---\n\n# Clean body\n\nNothing here is narration.\n";
   const p = write("head/frontmatter-only.md", onlyFm);
   const r = spawnSync(process.execPath, [headCli, "--fix", p], { encoding: "utf8", timeout: 30000 });
@@ -191,7 +202,7 @@ test("the pre-fix code rewrites a file whose only slop is in frontmatter", { ski
   assert.match(r.stdout, /\(fixed\)/, r.stdout);
 });
 
-test("the pre-fix code tallies its delimiter deletions as fixes and exits 0", { skip: skipHead }, () => {
+test("the pre-fix code tallies its delimiter deletions as fixes and exits 0" + headNote, { skip: headNote || false }, () => {
   // The real report from the field was "successful fix run, broken site", and
   // the reason was this line: the run counted the delimiter deletions as fixes.
   const root = path.join(tmp, "head-tree");
