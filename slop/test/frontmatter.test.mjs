@@ -144,11 +144,24 @@ test("--fix stays idempotent on a frontmatter file", () => {
 function headCode() {
   const fromEnv = process.env.F_SLOP_HEAD_CODE;
   if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
-  const git = spawnSync("git", ["show", "HEAD:slop/index.js"], { encoding: "utf8", cwd: path.resolve(here, "..", "..") });
-  if (git.status !== 0) return null;
-  const dest = path.join(tmp, "head-index.js");
-  fs.writeFileSync(dest, git.stdout);
-  return dest;
+  const root = path.resolve(here, "..", "..");
+  const rev = (args) => {
+    const r = spawnSync("git", args, { encoding: "utf8", cwd: root });
+    return r.status === 0 ? r.stdout : null;
+  };
+  // HEAD only holds the fix once the fix has landed, so it has to be proven
+  // buggy before it is trusted as a witness — otherwise the day this commit
+  // merges, these tests start asserting the bug still happens. `git show :file`
+  // (the index) also fails inside a shallow clone, hence the search.
+  const refs = ["HEAD^1", "HEAD^", "@{u}"];
+  const candidates = [...refs.map((r) => [r, rev(["show", `${r}:slop/index.js`])]), ["HEAD", rev(["show", "HEAD:slop/index.js"])]];
+  for (const [ref, src] of candidates) {
+    if (!src || src.includes("frontmatterSpan") || !src.includes("remainingFlagOnly")) continue;
+    const dest = path.join(tmp, "head-index.js");
+    fs.writeFileSync(dest, src);
+    return dest;
+  }
+  return null;
 }
 
 const HEAD_CODE = headCode();
@@ -160,7 +173,7 @@ if (HEAD_CODE) {
     fs.readFileSync(cli, "utf8").replace(/"\.\.\/\.\.\/index\.js"/, JSON.stringify(HEAD_CODE)),
   );
 }
-const skipHead = headCli ? false : "no pre-fix code: F_SLOP_HEAD_CODE unset and `git show HEAD:slop/index.js` failed";
+const skipHead = headCli ? false : "no pre-fix code to witness against: F_SLOP_HEAD_CODE is unset and no reachable ref holds the buggy version (a shallow clone, or the fix is already at the tip of every ref here)";
 test("the pre-fix code strips the frontmatter region of this exact fixture", { skip: skipHead }, () => {
   const p = write("head/pages/index.md", PAGE);
   const r = spawnSync(process.execPath, [headCli, "--fix", p], { encoding: "utf8", timeout: 30000 });
