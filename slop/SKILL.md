@@ -52,6 +52,23 @@ usage error — usable as a pre-commit/CI gate.
 - **Emoji strip:** decorative ✨🚀🔥💡🌟🎉🤖👋🎯⚡ only; status glyphs (✅❌)
   are kept.
 
+## What --fix may not touch
+
+A leading `---` ... `---` region is never rewritten. Those lines are data a
+build parses, not prose: one `--fix` run over a docs content directory stripped
+the opening delimiter from every page it touched and `astro build` answered
+`InvalidContentEntryDataError`. Hits inside the region are still **reported**,
+with their line numbers, so a gate sees them; they are counted as `N in
+frontmatter (not rewritten)`, the file is marked `(frontmatter: not rewritten)`
+rather than `(fixed)` when nothing else changed, and the run exits 1 because the
+slop is still there. A file whose only slop is a `title:` stays byte-identical
+on purpose: the fix is a human editing the title, not a tool editing the header.
+
+The same run also dropped blank lines and `---` section separators it had not
+been asked to cut, whenever a line the rules *did* change left them orphaned.
+Nothing is orphaned by a cut it survived, so a blank or a separator that still
+has its content is the author's and stays.
+
 A cut never stops at a period inside a quoted sentence, and a line whose
 remaining characters are all punctuation is dropped rather than left behind —
 that is what makes it safe to cut a chatbot sentence out of a bullet that also

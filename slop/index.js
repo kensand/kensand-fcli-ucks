@@ -308,6 +308,17 @@ const isJunk = (l) =>
 const leadBold = (line) => (line.match(/^\s*(?:[-*+]|\d+\.)\s+\*\*([^*]+)\*\*/) ?? line.match(/^\s*\*\*([^*]+)\*\*/))?.[1] ?? null;
 const wordCount = (s) => s.split(/\s+/).filter(Boolean).length;
 
+// A leading `---` ... `---` region is frontmatter: structured data a build
+// parses, not prose. scanText keeps the whole region, delimiters included, out
+// of the rewrite and out of the line-drop filters.
+function frontmatterSpan(lines) {
+  if (lines[0]?.trim() !== "---") return null;
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim() === "---") return { start: 0, end: i };
+  }
+  return null;
+}
+
 // scanLine returns { hits, fixedLine } — hits: {line,rule,text,action,fix}
 function scanLine(line, lineNo, opts = {}) {
   const hits = [];
@@ -432,8 +443,20 @@ function scanText(text, opts = {}) {
   const fixed = [];
   let changed = false;
   const inMemory = !!opts.memoryTree;
+  const fm = frontmatterSpan(lines);
   for (let i = 0; i < lines.length; i++) {
+    // Frontmatter is scanned so a gate still sees the hit, and its fixes are
+    // discarded so the rewrite cannot reach the region. Reported, never applied:
+    // that is the --fix contract for a file whose only slop is a title.
     const { hits, fixedLine, dropped } = scanLine(lines[i], i + 1, opts);
+    if (fm && i >= fm.start && i <= fm.end) {
+      // The region is marked so --fix can say what it deliberately left undone;
+      // the scan itself stays the same, so a gate still sees every hit here.
+      for (const h of hits) h.immutable = true;
+      allHits.push(...hits);
+      fixed.push(lines[i]);
+      continue;
+    }
     allHits.push(...hits);
     const f = dropped ? null : fixedLine;
     if (dropped || f !== lines[i]) changed = true;
@@ -442,12 +465,28 @@ function scanText(text, opts = {}) {
   if (!inMemory) allHits.push(...blockFlagsForFile(text));
   allHits.sort((a, b) => a.line - b.line);
   let text2 = fixed.filter((l) => l !== null).join("\n");
+
   // A label line ("Note:", "**Summary**") survives its own scan because it was
   // never slop; it only becomes junk once the content under it is cut. So the
   // orphan is removed after the pass, and only when the line it introduced is
   // gone — which keeps the pass idempotent.
-  text2 = text2.split("\n").filter((l, i, a) => !(isJunk(l) && (i === 0 || !a[i - 1].trim()))).join("\n");
-  text2 = text2.replace(/\n{3,}/g, "\n\n"); // collapse blanks left by dropped lines
+  //
+  // Three things narrow that rule, and each one is a line this pass used to eat:
+  //   · the region and its delimiters are not slop. The opening `---` is junk-shaped
+  //     and is deletable the moment the filter sees it with no line above it, which
+  //     is what a per-file filter does when the region is the file's head. The
+  //     per-line pass puts the region back verbatim, so each delimiter reaches here
+  //     with content above and below and cannot be dropped;
+  //   · a thematic break is junk-shaped too, but a heading is content the way a
+  //     blank line is not, so a separator that introduces one is not an orphan.
+  //     Measured: nine section separators vanished from one README;
+  //   · a blank line survives a cut only when the line it introduced is gone, so a
+  //     run of blanks is the only blank shape this may collapse — a separator's or a
+  //     heading's spacing never is.
+  const orphan = (l, i, a) =>
+    isJunk(l) && (i === 0 || !a[i - 1].trim()) && !/^[ \t]*-{3,}[ \t]*$/.test(l);
+  const text3 = text2.split("\n").filter((l, i, a) => !orphan(l, i, a)).join("\n");
+  text2 = text3.replace(/\n{3,}/g, "\n\n");
   if (text.endsWith("\n") && !text2.endsWith("\n")) text2 += "\n";
   const tics = countTics(text);
   if (tics > ANTITHESIS_THRESHOLD) {
@@ -553,14 +592,25 @@ export function register(_ctx) {
 
       const total = results.reduce((n, r) => n + r.hits.length, 0);
       const fixable = results.reduce((n, r) => n + r.hits.filter((h) => h.action === "fix").length, 0);
-      const remainingFlagOnly = (rs) => rs.reduce((n, r) => n + (r.fixed ? r.hits.filter((h) => h.action === "flag").length : r.hits.length), 0);
+      // One partition of every hit, so the summary adds up by construction:
+      // `applied` is what the run wrote, `immutable` is what it may never write,
+      // `flagged` is what a human decides. A scan run applies nothing, so the
+      // applied bucket is empty by definition there.
+      const applied = (r) => (r.fixed ? r.hits.filter((h) => h.action === "fix" && !h.immutable).length : 0);
+      const immutable = (r) => (flags.fix ? r.hits.filter((h) => h.action === "fix" && h.immutable).length : 0);
+      const flagged = (r) => (r.fixed ? r.hits.filter((h) => h.action === "flag").length : r.hits.filter((h) => !h.immutable).length);
+      const sum = (fn) => results.reduce((n, r) => n + fn(r), 0);
+      const nApplied = sum(applied), nImmutable = sum(immutable), nFlagged = sum(flagged);
+      // A file the run did not write, with hits it refused to rewrite: the
+      // "(fixed)" mark would claim a repair that never happened.
+      const untouchedButRefused = (r) => !r.fixed && r.hits.some((h) => h.immutable && h.action === "fix");
 
       if (flags.json) {
         process.stdout.write(JSON.stringify(results.filter((r) => r.hits.length), null, 1) + "\n");
       } else {
         for (const r of results) {
           if (!r.hits.length) continue;
-          process.stdout.write(r.name + (r.fixed ? "  (fixed)" : "") + "\n");
+          process.stdout.write(r.name + (r.fixed ? "  (fixed)" : flags.fix && untouchedButRefused(r) ? "  (frontmatter: not rewritten)" : "") + "\n");
           for (const h of r.hits.slice(0, max)) {
             const t = h.text.length > 50 ? h.text.slice(0, 47) + "…" : h.text;
             const where = h.fileLevel ? "  -" : String(h.line).padStart(4);
@@ -570,14 +620,16 @@ export function register(_ctx) {
         }
         if (!total) process.stdout.write("clean — no slop in " + targets.length + " file" + (targets.length === 1 ? "" : "s") + "\n");
         else if (flags.fix) {
-          const left = remainingFlagOnly(results);
-          process.stdout.write(`${total} hits · ${total - left} fixed · ${left} flag-only left\n`);
+          process.stdout.write(`${total} hits · ${nApplied} fixed · ${nFlagged} flag-only left${nImmutable ? ` · ${nImmutable} in frontmatter (not rewritten)` : ""}\n`);
         } else {
           process.stdout.write(`${total} hits in ${results.filter((r) => r.hits.length).length} file${results.filter((r) => r.hits.length).length === 1 ? "" : "s"} · ${fixable} fixable (--fix)\n`);
         }
       }
 
-      const remaining = flags.fix ? remainingFlagOnly(results) : total;
+      // A hit inside the immutable region is one the run could not act on, so it
+      // keeps the exit code at 1: --fix must not report a clean sweep over prose
+      // a human still has to look at.
+      const remaining = flags.fix ? nFlagged + nImmutable : total;
       process.exit(remaining > 0 ? 1 : 0);
     },
   };
