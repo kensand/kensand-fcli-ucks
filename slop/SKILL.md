@@ -66,8 +66,16 @@ on purpose: the fix is a human editing the title, not a tool editing the header.
 
 The same run also dropped blank lines and `---` section separators it had not
 been asked to cut, whenever a line the rules *did* change left them orphaned.
-Nothing is orphaned by a cut it survived, so a blank or a separator that still
-has its content is the author's and stays.
+A separator that still has a heading below it is not an orphan and stays, and
+so is a blank the cut did not strand: adjacency is measured after the cut, so a
+line that was only **rewritten** orphans nothing beside it. Two exceptions, both
+narrow. A blank at the head of a file with nothing but blanks below it is the
+residue of the cut above it and goes — that is the dangling stub the pass exists
+to clean, and the one place a blank below a blank is removed. A blank at the end
+of a file that has no blank above it is not stranded by a rewrite and stays,
+which the pre-fix filter got wrong in the other direction: it read the line
+above from the pre-cut array, so a hole counted as a blank and an unterminated
+file lost its final separator.
 
 A cut never stops at a period inside a quoted sentence, and a line whose
 remaining characters are all punctuation is dropped rather than left behind —

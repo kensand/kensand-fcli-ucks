@@ -464,28 +464,47 @@ function scanText(text, opts = {}) {
   }
   if (!inMemory) allHits.push(...blockFlagsForFile(text));
   allHits.sort((a, b) => a.line - b.line);
-  let text2 = fixed.filter((l) => l !== null).join("\n");
 
   // A label line ("Note:", "**Summary**") survives its own scan because it was
   // never slop; it only becomes junk once the content under it is cut. So the
   // orphan is removed after the pass, and only when the line it introduced is
   // gone — which keeps the pass idempotent.
   //
-  // Three things narrow that rule, and each one is a line this pass used to eat:
-  //   · the region and its delimiters are not slop. The opening `---` is junk-shaped
-  //     and is deletable the moment the filter sees it with no line above it, which
-  //     is what a per-file filter does when the region is the file's head. The
-  //     per-line pass puts the region back verbatim, so each delimiter reaches here
-  //     with content above and below and cannot be dropped;
-  //   · a thematic break is junk-shaped too, but a heading is content the way a
+  // Four things narrow that rule, and each is a line this pass used to eat:
+  //   · the region and its delimiters are not slop. The opening `---` is
+  //     junk-shaped and becomes deletable the moment the filter sees no line above
+  //     it, which is what a per-file filter does when the region is the file's
+  //     head. The per-line pass puts the region back verbatim, so each delimiter
+  //     reaches here with content above and below and cannot be dropped;
+  //   · a thematic break is junk-shaped too, and a heading is content the way a
   //     blank line is not, so a separator that introduces one is not an orphan.
-  //     Measured: nine section separators vanished from one README;
-  //   · a blank line survives a cut only when the line it introduced is gone, so a
-  //     run of blanks is the only blank shape this may collapse — a separator's or a
-  //     heading's spacing never is.
-  const orphan = (l, i, a) =>
-    isJunk(l) && (i === 0 || !a[i - 1].trim()) && !/^[ \t]*-{3,}[ \t]*$/.test(l);
-  const text3 = text2.split("\n").filter((l, i, a) => !orphan(l, i, a)).join("\n");
+  //     Nine section separators vanished from one README;
+  //   · a blank's neighbours are read from the array after the cut. `fixed` has a
+  //     hole (null) where a line was cut and the array being filtered does not, so a
+  //     source line number and a position in that array are different lines: a hole
+  //     read as a blank makes the line above it look stranded. `above` is built from
+  //     the kept indices rather than from positions, which is what makes that
+  //     distinction impossible to lose;
+  //   · adjacency, not blankness, decides an orphan: junk shaped with a blank (or
+  //     nothing) on both sides has no content left to introduce. The blank a whole
+  //     line cut leaves is the cut's own residue and goes with it, and that is the
+  //     one blank whose neighbour below is allowed to be blank too. A rewrite
+  //     leaves no residue, so nothing beside one is stranded — which is also why a
+  //     second pass over the same file finds nothing to do.
+  const keptIdx = fixed.flatMap((l, i) => (l === null ? [] : [i]));
+  const after = keptIdx.map((i) => fixed[i]);
+  let text2 = after.join("\n");
+  // -1 when the line above this one is still there, -2 when it was cut, -3 at the
+  // head of the file. Only -2 can strand a blank: a cut is the only thing here that
+  // removes a line.
+  const above = keptIdx.map((i, k) => (k === 0 ? -3 : keptIdx[k - 1] === i - 1 ? -1 : -2));
+  const blank = (arr, i) => i < 0 || i >= arr.length || arr[i] === "";
+  const orphan = (l, i, arr) => {
+    if (!isJunk(l) || /^[ \t]*-{3,}[ \t]*$/.test(l)) return false;
+    if (l === "" && above[i] === -2 && blank(arr, i + 1)) return true;
+    return blank(arr, i - 1) && blank(arr, i + 1);
+  };
+  const text3 = after.filter((l, i, arr) => !orphan(l, i, arr)).join("\n");
   text2 = text3.replace(/\n{3,}/g, "\n\n");
   if (text.endsWith("\n") && !text2.endsWith("\n")) text2 += "\n";
   const tics = countTics(text);
