@@ -408,7 +408,36 @@ function resolveNamed(name) {
     return p.error ? { error: p.error, name } : { missing: true };
   }
   return { missing: true };
-}/** Stage 1: the box, with no subprocess at all. `file:` and `::field` names are
+}
+
+/** `f creds get <name> --secrets` with the provider ladder reachable — the only
+ *  way a `name::field` request gets answered (vaultwarden resolves
+ *  `Item::password`). The marker is cleared rather than left alone: this uck's
+ *  sibling `file:` lookup sets it to `1` to stop creds re-entering the provider
+ *  that owns it, and `1` here would decline the ladder this call exists to use.
+ *  Returns { value } | { error } | {}. */
+function providerGet(name) {
+  const bin = process.env.FCLI_BIN || process.env.F_BIN || "f";
+  const env = { ...process.env, F_CREDS_NO_PROVIDER: "" };
+  let out;
+  try {
+    out = execFileSync(bin, ["creds", "get", name, "--secrets"], {
+      encoding: "utf8",
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 60_000,
+    });
+  } catch (e) {
+    const msg = (e?.stderr ?? e?.message ?? "").toString().trim().split("\n")[0] || "lookup failed";
+    if (/no such cred|locked/i.test(msg)) return {};
+    return { error: msg };
+  }
+  const value = out.replace(/\r\n/g, "\n").trim();
+  return value ? { value } : {};
+}
+
+/** Stage 1: the box, with no subprocess at all. `file:` and `::field` names are
  *  left for stage 2 — the daemon serves neither. */
 async function probeBox(credsApi, names) {
   const tried = [];
@@ -1082,6 +1111,6 @@ export function register(ctx) {
   };
 }
 
-export { cmdStatus, storeOpen };
+export { cmdStatus, storeOpen, findKey, providerGet };
 export default { register };
 
