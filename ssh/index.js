@@ -257,12 +257,14 @@ function daemonCall(msg, socket, timeoutMs = 5_000) {
  * passes ctx = { fVersion, ucks, self } with no `registry` at all — which is why
  * `f ha`/`f fj` silently miss their creds — so nothing here depends on it.
  *
+ * `socket` is where to ask, decided once by the caller. A per-name read may report
+ * a MISS but must never declare the store locked: that question belongs to
+ * `storeOpen()` (CONTRACT C0), and answering it here is what made a healthy store
+ * read as locked.
+ *
  * Returns { value, src } | { locked } | { missing } | { error }.
  */
-async function readCred(name, credsApi) {
-  const state = credsUnlocked();
-  if (!state) return { locked: true };
-
+async function readCred(name, credsApi, socket = CRED_SOCKET) {
   // `ssh::password` and friends are provider vocabulary, not box keys.
   if (name.includes("::")) {
     const p = providerGet(name);
@@ -297,7 +299,7 @@ async function readCred(name, credsApi) {
   // prints it — the same mirror-blindness that made `f gh` tell kenny to store
   // a token that already existed. A key stored in the vault should be readable.
   for (const key of [name, "mirror:" + name]) {
-    const r = await daemonCall({ op: "get", name: key, b64: true }, state.socket);
+    const r = await daemonCall({ op: "get", name: key, b64: true }, socket);
     if (r?.ok && (r.value != null || r.b64 != null)) {
       const raw = r.b64 != null ? Buffer.from(r.b64, "base64").toString("utf8") : r.value;
       if (raw) return { value: raw, src: `creds:${name}` };
@@ -377,10 +379,14 @@ function credCandidates(host, explicit) {
  * Returns { pem, src } | { locked } | { error, name } | { missing: true }.
  */
 async function findKey(credsApi, names) {
-  if (!(await storeOpen(credsApi))) return { locked: true };
+  const open = await storeOpen(credsApi);
+  if (!open) return { locked: true, storeSaysOpen: false };
   const fast = await probeBox(credsApi, names);
   if (fast.pem) return fast;
-  if (fast.locked) return { locked: true };
+  // `open` here is creds' own answer, remembered. A refusal that re-asks
+  // storeOpen() gets the same "open" back and then prints the unlock hint anyway,
+  // which is the contradiction this whole path exists to stop printing.
+  if (fast.locked) return { locked: true, storeSaysOpen: true };
 
   // Deliberately stops here: nothing in the happy path spawns `f`. Packed
   // `file:` entries and `::field` provider names are resolved only when they
@@ -442,6 +448,14 @@ function providerGet(name) {
 async function probeBox(credsApi, names) {
   const tried = [];
   let firstError = null;
+  // CONTRACT C0, applied once for the whole ladder rather than once per name: creds
+  // decides open-vs-locked, the lockfile only supplies the socket. Reading the
+  // lockfile's OPENNESS here is what produced the split-brain — status said
+  // "creds unlocked" over the same file that made every other command refuse with
+  // "creds are locked / fix: f creds unlock". A store with no readable lockfile has
+  // the conventional socket, and an unreachable daemon answers as a miss, not a lock.
+  if (!(await storeOpen(credsApi))) return { locked: true, tried };
+  const socket = credsUnlocked()?.socket || CRED_SOCKET;
   for (const name of names) {
     if (tried.includes(name)) continue;
     if (name.startsWith("file:") || name.includes("::")) {
@@ -451,7 +465,7 @@ async function probeBox(credsApi, names) {
       if (r.error && !firstError) firstError = { name, error: r.error };
       continue;
     }
-    const r = await readCred(name, credsApi);
+    const r = await readCred(name, credsApi, socket);
     tried.push(name);
     if (r.locked) return { locked: true, tried };
     if (r.value) {
@@ -839,6 +853,24 @@ function usage() {
 
 // --------------------------------------------------------------- commands
 
+/**
+ * The locked refusal. It names WHICH lock this is — the creds store's, not ssh's —
+ * and only offers `f creds unlock` when that command could still do something.
+ *
+ * `storeSaysOpen` is the verdict that produced the refusal, passed in rather than
+ * re-asked: re-asking returns "open" and then prints the hint anyway. That hint is
+ * the ticket — the message said "creds are locked / fix: f creds unlock" on a store
+ * `f creds status` called unlocked, and running it answered "already unlocked".
+ */
+function lockedRefusal(storeSaysOpen) {
+  return [
+    "creds store is locked (the ssh key lives there, not in ~/.ssh)",
+    storeSaysOpen
+      ? "  creds says the store is open but no read answered — look there, not at ssh: f creds status"
+      : "  fix: f creds unlock",
+  ];
+}
+
 async function cmdStatus(credsApi, opts) {
   const sock = process.env.SSH_AUTH_SOCK && agentAlive(process.env.SSH_AUTH_SOCK)
     ? process.env.SSH_AUTH_SOCK
@@ -861,7 +893,7 @@ async function cmdStatus(credsApi, opts) {
 
 async function cmdSetup(credsApi, opts) {
   const key = await findKey(credsApi, credCandidates("", opts.cred));
-  if (key.locked) fail(["creds are locked", "  fix: f creds unlock"]);
+  if (key.locked) fail(lockedRefusal(key.storeSaysOpen));
   if (key.error) fail([`could not read '${key.name}': ${key.error}`]);
   if (!key.pem) fail([
     "no key found",
@@ -920,7 +952,7 @@ async function cmdList() {
 async function cmdLoad(dest, credsApi, opts) {
   const host = hostFromDest(dest);
   const key = await findKey(credsApi, credCandidates(host, opts.cred));
-  if (key.locked) fail(["creds are locked", "  fix: f creds unlock"]);
+  if (key.locked) fail(lockedRefusal(key.storeSaysOpen));
   if (key.error) fail([`could not read '${key.name}': ${key.error}`]);
   if (!key.pem) fail([
     "no key found",
@@ -955,7 +987,7 @@ async function cmdAdd(credsApi, opts) {
     ]);
   }
   const key = await findKey(credsApi, credCandidates("", opts.cred));
-  if (key.locked) fail(["creds are locked", "  fix: f creds unlock"]);
+  if (key.locked) fail(lockedRefusal(key.storeSaysOpen));
   if (!key.pem) fail([`no key found (${key.error ?? "not set"})`]);
   process.stdout.write(key.pem);
   return 0;
@@ -967,7 +999,8 @@ async function cmdRun(tool, argv, credsApi, opts) {
   const dest = tool === "rsync" ? "" : argv.find((a) => !a.startsWith("-") && looksLikeHost(a)) ?? "";
   const host = tool === "rsync" ? "" : looksLikeHost(dest);
   const key = await findKey(credsApi, credCandidates(host, opts.cred));
-  if (key.locked) fail(["creds are locked", "  fix: f creds unlock", "  or use the agent path: f ssh setup && f ssh load"]);
+  if (key.locked)
+    fail([...lockedRefusal(key.storeSaysOpen), "  or use the agent path: f ssh setup && f ssh load"]);
   if (key.error) fail([`could not read '${key.name}': ${key.error}`]);
   if (!key.pem) fail([
     "no key found",

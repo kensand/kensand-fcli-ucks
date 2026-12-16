@@ -104,6 +104,17 @@ resolved through the credential-provider ladder.
 
 ## Gotchas worth knowing
 
+- **A locked store is called the creds store's lock, and `f creds unlock` is only
+  offered when it would help.** `f ssh` reads the key from the creds store, so an
+  unreadable key is a store problem, never an ssh one. When creds itself reports the
+  store open but no read answered, the refusal sends you to `f creds status` instead
+  of repeating an unlock that already returned "already unlocked".
+- **The lockfile is not an oracle about open vs locked** (CONTRACT C0). Ask creds;
+  `~/.f/.creds-daemon` only says *which socket* to talk to. `f creds unlock
+  --permanent` writes it with `"ttl":null`, so any `start + ttl*1000 > now` check is
+  NaN and reports a healthy store as locked — this exact arithmetic broke `f ssh`,
+  `f gh`, `f ha` and `f mqtt` in turn. `credsUnlocked()` is a fallback for when there
+  is no credsApi to ask, never a veto on an answer creds already gave.
 - **A PEM needs its trailing newline.** `printf '%s' "$KEY" | ssh-add -` fails with
   `invalid format` on OpenSSH 10.6. The creds daemon trims stored values, so the uck
   re-adds it (`normalizePem`). Hand-copying a key out of the store will bite you here.
