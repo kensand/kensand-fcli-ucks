@@ -555,6 +555,21 @@ const MARKER_KEYS = [ARG_OBJECT, ARG_RAW_JSON];
 
 const JSON_CT = "application/json";
 
+/** Which character a token that is INTENDED as a JSON document starts with, or null.
+ *
+ * `=` is what separates a `key=value` pair, and it is also what base64 pads with. A
+ * payload that opens with `{`, `[` or a quote cannot be a field name typed by a human,
+ * so its `=` belongs to the value and the token is a document -- whole or truncated.
+ * Base64 pads to a multiple of 4, so this is not an edge case: any `content`/`sha` field
+ * whose plaintext length is not a multiple of 3 carries at least one `=`, which is how
+ * `f fj PUT …/contents/<path> '{"content":"<base64>"}'` stored an empty file and reported
+ * a commit. Deciding the argument form by "does this token contain =" was the defect.
+ */
+const documentShapeStart = (token) => {
+  const s = String(token).trimStart();
+  return s.startsWith("{") || s.startsWith("[") || s.startsWith('"') ? s[0] : null;
+};
+
 /** Refuse a raw write whose payload is not a JSON OBJECT -- the ARGUMENT case.
  *
  * An argument is the caller's whole document, so a scalar or an array in it is a
@@ -2188,10 +2203,10 @@ export function register(_ctx) {
         // JSON.parse handed back a STRING, and the string was dropped -- the write went out
         // with no body and the instance answered 201 over the unchanged object.
         const firstArg = argTokens[0];
-        const isPair = (t) => {
-          const eq = String(t).indexOf("=");
-          return eq > 0;
-        };
+        // A token that opens like a JSON document is the JSON form whatever follows its
+        // first `=`; only a token that could be a field name is a pair. `isPair` alone
+        // read `{"content":"aGVsbG8="}` as one pair named `{"content":"aGVsbG8`.
+        const isPair = (t) => documentShapeStart(t) === null && String(t).indexOf("=") > 0;
         const maybeJson = firstArg;
         let inlineParsed;
         if (maybeJson !== undefined && !isPair(maybeJson) && String(maybeJson).trim() !== "") {
@@ -2200,6 +2215,22 @@ export function register(_ctx) {
         if (firstArg !== undefined && !isPair(firstArg)) {
           if (inlineParsed === undefined) {
             // Not a pair and not JSON: it used to be dropped and the call sent anyway.
+            if (documentShapeStart(maybeJson) !== null) {
+              // A truncated or mangled document. The `=` that chose the pair form sits
+              // INSIDE it, so by here the argument has already been cut in half: the piece
+              // a caller would recognise as their payload is gone, which is why this message
+              // names the shape and the repair instead of quoting the fragment back.
+              err(
+                `${method} ${rawUrl} was given an argument that opens like a JSON document (${JSON.stringify(
+                  documentShapeStart(maybeJson),
+                )}) and does not parse as one: ${describeValue(maybeJson)}.\n` +
+                  "  A JSON argument that stops short is not a payload fj can send: the field the route writes\n" +
+                  "  is the part that went missing, and a contents PUT with no content STORES AN EMPTY FILE\n" +
+                  "  and answers 200 with a commit. fj refuses and sends nothing.\n" +
+                  `  f fj ${method} ${rawUrl} -f payload.json                     # the shell-proof form\n` +
+                  `  f fj ${method} ${rawUrl} '{"title":"new title"}'             # the whole document, quoted`,
+              );
+            }
             rejectNonObject(maybeJson);
           } else if (!isPlainObject(inlineParsed)) {
             rejectNonObject(inlineParsed);
@@ -2225,6 +2256,28 @@ export function register(_ctx) {
                   "  a field still gets a 2xx, so nothing downstream could have told.\n" +
                   `  f fj ${method} ${rawUrl} title='new title' milestone=3\n` +
                   `  f fj ${method} ${rawUrl} '{"title":"new title","milestone":3}'`,
+              );
+            }
+            const documentShape = documentShapeStart(tok);
+            if (documentShape !== null) {
+              // A token that OPENS like a JSON document but does not parse as one, in the
+              // pair form. Its `=` is inside the document, so it is the split point: the
+              // key came out as `{"content":"aGVsbG8` and the value as the rest of the
+              // document, and the contents route -- which does not require `content` --
+              // answered 200 and stored an empty file. The pair form is for names typed as
+              // `milestone=3`, never for `{`, `[` or a quote: a bare scalar is refused on a
+              // write by rejectNonObject below, and refusing a document-shaped token here
+              // costs a call that was already going to be refused, while guessing costs a
+              // file. The token is truncated at the `=` here, so the argument that broke is
+              // unrecognisable by the time anything could echo it; -f is what survives a shell.
+              err(
+                `${method} ${rawUrl} was given ${JSON.stringify(tok)}, which opens like a JSON document and\n` +
+                  `  does not parse as one, so fj cannot tell what payload to send. Its "=" is not a pair\n` +
+                  "  separator: reading it as one leaves a field name that is half a document and drops the\n" +
+                  "  field the route writes, and a contents PUT with no content STORES AN EMPTY FILE and\n" +
+                  "  answers 200 with a commit. fj refuses and sends nothing.\n" +
+                  `  f fj ${method} ${rawUrl} -f payload.json                       # the shell-proof form\n` +
+                  `  f fj ${method} ${rawUrl} '${JSON.stringify({ content: "<base64>", message: "m" })}'   # the whole document, quoted`,
               );
             }
             const raw = tok.slice(eq + 1);
