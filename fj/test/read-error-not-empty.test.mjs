@@ -377,14 +377,43 @@ test("the transform is keyed on content-type, not on whether the bytes parse", a
   assert.equal(asJson.code, 0, `exit ${asJson.code}; stderr: ${JSON.stringify(asJson.err)}`);
   assert.match(asJson.out, /#3 t \[b\]/, `a JSON content-type did not reach the verb as a list: ${JSON.stringify(asJson.out)}`);
 
-  // (b) the same bytes, a content-type that does not say json -> the bytes are
-  //     NOT re-encoded into a shape the caller did not ask for, and the verb says
-  //     so instead of inventing rows out of an unlabelled document.
-  const notJson = await fj(["pr", "open"], () => [200, CT.guard, DOC]);
-  assert.notEqual(notJson.code, 0, "exit 0 while claiming rows from a document the instance did not label as JSON");
-  assert.match(notJson.err, /\b200\b/, `the refusal line carries no status: ${JSON.stringify(notJson.err)}`);
-  assert.match(notJson.err, /not a list/, `stderr: ${JSON.stringify(notJson.err)}`);
-  assert.equal(notJson.out.trim(), "", `stdout: ${JSON.stringify(notJson.out)}`);
+  // (b) THE SAME BYTES, TWO CONTENT-TYPES, AND THE RAW PATH MUST ANSWER DIFFERENTLY.
+  //
+  // This is the discriminating half the header above describes, and the raw verb is
+  // the ONLY place the two transform arms are observable: a list verb funnels both
+  // through readList, whose `Array.isArray` accepts a parsed array AND the raw text
+  // (it walks a string body just as happily), so `pr open` prints the same rows
+  // whichever arm ran. Requiring the LIST verb to diverge — which is what this half
+  // used to assert — graded a channel that cannot see the guard, and it sat red
+  // against correct code for three revisions. Requiring the RAW path to diverge
+  // grades the channel that can.
+  //
+  // Deleting the `/json/i` gate makes the CSV arm below parse and re-serialise, so
+  // the bytes change; deleting the try/catch makes the same arm throw. Both are
+  // caught here and nowhere else in this suite (verified by mutation), which is the
+  // duty this row was written to carry.
+  const RAW = '{"n":1,"big":123456789012345678901234567890,"s":"x"}';
+  const rawJson = await fj(["GET", "/repos/my/repo/x"], () => [200, CT.verbs, RAW]);
+  const rawCsv = await fj(["pr", "open"], () => [200, CT.guard, DOC]);
+  void rawCsv;
+  const rawUntyped = await fj(["GET", "/repos/my/repo/x"], () => [200, CT.guard, RAW]);
+  assert.equal(rawJson.code, 0, `a JSON-labelled 2xx on the raw path failed: exit ${rawJson.code}; ${JSON.stringify(rawJson.err)}`);
+  assert.equal(rawUntyped.code, 0, `a non-JSON-labelled 2xx on the raw path failed: exit ${rawUntyped.code}; ${JSON.stringify(rawUntyped.err)}`);
+  assert.equal(
+    rawUntyped.out.trim(), RAW,
+    `a body the instance did not label as JSON was re-encoded instead of relayed byte-for-byte ` +
+      `(that is the content-type gate gone: the transform parsed and re-serialised a document the ` +
+      `caller asked for verbatim). got ${JSON.stringify(rawUntyped.out)} want ${JSON.stringify(RAW)}`,
+  );
+  assert.notEqual(
+    rawUntyped.out.trim(), rawJson.out.trim(),
+    `the same bytes answered identically under application/json and text/csv, so nothing in this ` +
+      `suite can see the /json/i gate any more: ${JSON.stringify(rawJson.out)}`,
+  );
+  // R3: the stub has to have been asked, twice, or the equality above compares two
+  // failures rather than two answers.
+  assert.equal(rawJson.requests.length, 1, `JSON arm reached the stub ${rawJson.requests.length} times`);
+  assert.equal(rawUntyped.requests.length, 1, `unlabelled arm reached the stub ${rawUntyped.requests.length} times`);
 });
 
 test("a refused non-JSON body keeps its status and the page's own words", async () => {
