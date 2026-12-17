@@ -156,19 +156,29 @@ jobs:
           # takes ~95 s on a clean tree, so the silence below is the suite running and
           # carries no information. It is labelled here rather than left to be
           # re-diagnosed as an incident the next time someone reads a log.
-          # The number in this line is split in two, and the split matters more than the
-          # total. Summing per-suite wall times gives ~23 s (node 22: mqtt 9.1, web-access
-          # 3.3, ha 2.5, fj 2.3, slop 1.6, vaultwarden 1.5, gh 1.3, orca 1.0, ssh 0.7), but
-          # `node test/run-all.mjs` on the same tree takes ~76 s. The ~52 s gap is the root
-          # runner's OWN work — discovery and its per-suite spawnSync — and it is invisible
-          # in this step, because redirecting to a byte-faithful artifact means nothing from
-          # the runner's own stdout can appear before the run ends. That invisibility is the
-          # real content of the ~95 s gap that got mistaken for a 110 s incident: it was not
-          # a hang and it was not the suites, it was the half of the run that cannot report
-          # progress in this shape. Stated as halves so the next reader does not have to
-          # re-derive it, and so a genuinely stuck suite (no output for many minutes, then a
-          # SIGTERM row naming it in the artifact) still looks different from this.
-          echo "note: nothing prints until the root runner exits. Expect ~76 s here on a clean tree: ~23 s of suite wall time + ~52 s of root-runner overhead that this redirect cannot show. Silence is normal; a hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
+          # What the silence is made of, because the TOTAL is the wrong thing to quote and
+          # my first version of this note attributed the split to the wrong cause. It is not
+          # "suites vs runner overhead". Per-suite wall time on node 22 is ~23 s (mqtt 9.1,
+          # web-access 3.3, ha 2.5, fj 2.3, slop 1.6, vaultwarden 1.5, gh 1.3, orca 1.0,
+          # ssh 0.7); the whole root runner is ~76 s. The gap is almost entirely ONE suite:
+          # the repo's own test/ suite, run through test/run-tests.mjs, ~48 s of that 76 s.
+          # Localised by running `node test/run-all.mjs mqtt gh fj` — three suites, none of
+          # them test/ — which takes 12.8 s. Discovery and the per-suite spawn together cost
+          # about 2 s, not 52 s; I wrote 52 s down as "runner overhead" without localising it
+          # and shipped that, which is the same mistake as quoting the ~95 s total.
+          #
+          # Why it is invisible here: redirecting to a byte-faithful artifact — which is what
+          # lets step 8 grade this step — necessarily holds the runner's own stdout until the
+          # run ends. So the single longest thing in this step is a suite that cannot report
+          # progress, and that, not any hang, is what made a ~95 s gap read as an incident.
+          # A real hang keeps a positive signature: the artifact ends in a TIMEOUT or
+          # UNRUNNABLE row naming the suite.
+          #
+          # Do not add a watcher to this step. A loop that echoes the discovered suite list
+          # prints its lines regardless of which suite is running, manufacturing output
+          # unrelated to the state it claims to show — the thing item 286 refuses. Progress
+          # has to come from the root runner itself, on its own stderr, as it spawns each suite.
+          echo "note: nothing prints until the root runner exits. ~76 s here is normal and most of it is the repo's own test/ suite (~48 s); see above. A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
           node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
           cat /tmp/tests.txt
