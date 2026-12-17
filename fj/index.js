@@ -966,9 +966,26 @@ function rawSuffix(res) {
  *     is the same lie as a page passed off as a census (item 282's rule).
  */
 const LIST_PAGE_CAP = 200;
-/** Forgejo's own default page size (`pagination.DefaultPageSize`), measured as the
- *  row count of page 1 for an unbounded list read on this instance. */
-const DEFAULT_PAGE_SIZE = 30;
+/**
+ * The row count assumed when NOTHING states the page size, and it is deliberately
+ * ABOVE every measured default rather than equal to one of them.
+ *
+ * Measured on forgejo.kensand.net (2026-12-17), unbounded reads, rows per page:
+ *   /repos/kensand.net/durak/pulls?state=open                     -> 2 of 2 (page 1 short, no rel=next: a real census)
+ *   /repos/kensand.net/607-infrastructure/issues?state=open       -> 15, and 15 total (short page, census)
+ *   /repos/kensand/607-infrastructure/issues?state=all            -> 30 then another 30 on page 2
+ *   /repos/kensand/607-infrastructure/issues?state=open&limit=1   -> 1 (so limit= caps, and says nothing about it)
+ * so Forgejo's page size is 30 for the pulls-shaped default and larger elsewhere
+ * (Gitea's issue list uses 50): the number is per-route and per-sort, not a constant.
+ *
+ * Which way to err follows from the asymmetry: assume a page size that is too SMALL
+ * and a full page looks short, the walk stops early, and `pages=N rows=M` reports a
+ * census that is really a truncation — the exact defect this file exists to kill.
+ * Assume one too LARGE and the cost is one extra page fetch, because a page under the
+ * assumed size ends the walk and an empty page ends it too. So: 100, above every
+ * measured default, and the server's own `per_page=` always beats it when present.
+ */
+const DEFAULT_PAGE_SIZE = 100;
 
 /** The `Link` header of a response, lowercased key first (axios normalises; the
  *  fallback covers a hand-built response in tests and a Headers instance). */
@@ -1060,6 +1077,15 @@ function splitTarget(target) {
   return { path, query };
 }
 
+/** The `limit=` a read carries, in the path query or the argument object, or null. */
+function limitValue(...sources) {
+  for (const q of sources) {
+    const v = q ? q.limit : undefined;
+    if (v !== undefined && v !== null && v !== "") return String(v);
+  }
+  return null;
+}
+
 /** Refuse a `limit=` found in a query object before it can silently cap a read. */
 function refuseLimit(where, query) {
   const v = query ? query.limit : undefined;
@@ -1067,17 +1093,40 @@ function refuseLimit(where, query) {
   limitRefusal(where, String(v));
 }
 
-/** The refusal for a `limit=` on a list read, naming what to type instead. */
+/**
+ * The refusal for a `limit=` on a list read, naming what to type instead.
+ *
+ * The two remedy lines are built from the caller's OWN path with the limit= pair
+ * removed/replaced, so they are commands that can be pasted. They are assembled
+ * from `path` and `NL` via concatenation, not interpolation of those names inside a
+ * template: `${NL}` inside a template literal is not the const NL, it is undefined,
+ * and that is exactly what this message shipped with — it printed the five
+ * characters `${NL}` into the operator's terminal. Caught by running the refusal,
+ * not by reading it: the suite asserts words (`/limit/`, `/per_page/`) that the
+ * mangled line still contained, so a green suite said nothing about it.
+ */
 function limitRefusal(where, value) {
+  // `where` is verb + path and nothing else; taking the last token is the PATH.
+  const path = String(where).split(" ").slice(-1)[0];
+  // The two remedies are the caller's OWN path, one with the cap removed and one
+  // with it turned into the knob that works. Which separator to use depends on where
+  // the cap sits: written in the path (`?state=open&limit=1`) or handed as a separate
+  // argument (`GET <path> limit=1`) — and both are measured shapes, so both are
+  // handled rather than one guessed at.
+  const inPath = /[?&]limit=/.test(path);
+  const bare = inPath ? path.replace(/[?&]limit=[^&]*/, "").replace(/[?&]$/, "") : path;
+  const sliced = inPath
+    ? path.replace(/([?&])limit=[^&]*/, "$1per_page=" + value)
+    : path + "?per_page=" + value;
   err(
-    `${where} carried limit=${value}, and limit= is NOT the page-size knob on Forgejo/Gitea.${NL}` +
-      "  It caps the reply to one slice and the response carries no field saying so, so an empty${NL}" +
-      "  or short array cannot be told apart from \"there are none\". That is how a sweep of${NL}" +
-      "  pulls?state=open reported \"no open PRs\" for a repo whose PRs were on page 2.${NL}" +
-      "  fj refuses rather than answering a question whose answer it cannot certify:${NL}" +
-      `    f fj GET ${where.split(" ").slice(-1)[0].replace(/[?&]limit=[^&]*/, "").replace(/[?&]$/, "")}   # every page, printed as pages=N rows=M\n` +
-      `    f fj GET ${where.split(" ").slice(-1)[0].replace(/([?&])limit=[^&]*/, "$1per_page=" + value)}   # really mean "the first ${value} rows"\n` +
-      "  (page=N picks a page; per_page=N picks the page size; both are reported as a partial read)",
+    `${where} carried limit=${value}, and limit= is NOT the page-size knob on Forgejo/Gitea.` + NL +
+      "  It caps the reply to one slice and the response carries no field saying so, so an empty" + NL +
+      "  or short array cannot be told apart from \"there are none\". That is how a sweep of" + NL +
+      "  pulls?state=open reported \"no open PRs\" for a repo whose PRs were on page 2." + NL +
+      "  fj refuses rather than answering a question whose answer it cannot certify:" + NL +
+      "    f fj GET " + bare + "                    # every page, reported as pages=N rows=M\n" +
+      "    f fj GET " + sliced + "   # to really mean the first " + String(value) + " rows\n" +
+      "  (page=N picks a page; per_page=N picks the page size; either one is printed as a partial read)",
   );
 }
 
@@ -1098,10 +1147,15 @@ async function readList(client, target, extraQuery = {}, base = "") {
   // CALLER wrote into the path is checked on its own because that is the exact
   // spelling from the incident (`GET pulls?state=open&limit=1`); the merged
   // object is checked too because `GET <path> limit=1` arrives as a query param.
-  const limitWhere = `GET ${first.path}`;
-  refuseLimit(limitWhere, first.query);
+  // ONE guard on the MERGED query. Both spellings land there — `GET path?limit=1`
+  // via the path query, `GET path limit=1` via the argument object — so checking the
+  // merge once cannot miss either, and there is no second copy for a mutant to
+  // delete while the other still refuses. (`refuseLimit` is a wrapper over
+  // limitValue+limitRefusal; this reads the value directly so the where-line can
+  // carry it.)
   const query = { ...extraQuery, ...first.query };
-  refuseLimit(limitWhere, query);
+  const limitSeen = limitValue(query);
+  if (limitSeen !== null) limitRefusal(`GET ${first.path}`, limitSeen);
   // Did the CALLER ask for one page? Then one page is the answer they asked for,
   // and the job is to label it, not to hide it.
   const singlePageAsked =
@@ -2145,7 +2199,7 @@ function assertRepoMatchesInstance(sel, flagUrl, runId, rest = []) {
     err(
       "--repo " + asked + " names instance " + JSON.stringify(first) + ", but this", +
       " command resolves no instance: no --url, no FORGEJO_URL and no git origin", +
-      " here, so " + JSON.stringify(first) + " would not be used as a host." + NL +
+      " here, so \" + JSON.stringify(first) + \" would not be used as a host." + NL +
       "      f fj --url " + (/^https?:/.test(asked) ? asked : "https://" + first) + " ... --repo " + repoPart,
     );
   }
@@ -2450,8 +2504,8 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
         "  so a short or empty array is indistinguishable from \"there are none\" — which is how a" + NL +
         "  sweep of open PRs reported none for PRs that were on page 2. fj will not answer a" + NL +
         "  question it cannot certify:" + NL +
-        `    f fj call ${name} <same params> per_page=${String(params.limit)}   # really mean "the first ${String(params.limit)} rows"\n` +
-        "    f fj GET /repos/<owner>/<repo>/pulls?state=open                 # every page, as pages=N rows=M",
+      "    f fj call " + name + " <same params> per_page=" + String(params.limit) + "   # really mean the first " + String(params.limit) + " rows\n" +
+      "    f fj GET /repos/<owner>/<repo>/pulls?state=open                 # every page, as pages=N rows=M",
     );
   }
 
