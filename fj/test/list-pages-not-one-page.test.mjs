@@ -101,6 +101,12 @@ function cloneOf(originUrl) {
 async function fj(tokens, respond) {
   const prevCwd = process.cwd();
   const requests = [];
+  // R3: the access log is the stub's evidence, and the URL is the part of it that
+  // matters. A double-prefixed follow (`/api/v1/http://host/api/v1/…`) still gets a
+  // 200 and a body from a stub that matches the endpoint loosely, so a row that only
+  // COUNTS requests passes on a walk that asked for nonsense. `fjPaths` holds the
+  // hits whose path is sane; a row asserts both counts agree to catch that mutant.
+  const fjPaths = [];
   // stderr is captured through a TEMPORARY FILE on the same fd, not by patching
   // process.stderr.write. reportListTally() writes through the stream handle it
   // captured at module load — deliberately, so no caller can make the tally
@@ -113,6 +119,7 @@ async function fj(tokens, respond) {
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
       requests.push({ method: req.method, url: req.url, path: req.url.split("?")[0] });
+      if (!BAD_URL.test(req.url)) fjPaths.push(req.url);
       const [status, headers, payload] = respond(req, requests.length);
       res.writeHead(status, headers || {});
       res.end(payload);
@@ -184,8 +191,11 @@ async function fj(tokens, respond) {
     const m = /(\[[\s\S]*\]|\{[\s\S]*\})/.exec(text);
     if (m) { try { data = JSON.parse(m[1]); } catch { data = null; } }
   }
-  return { code, out: text, err: errAll, requests, data, pages, rows, wrapper };
+  return { code, out: text, err: errAll, requests, fjPaths, data, pages, rows, wrapper };
 }
+
+/** A path that contains another URL is a broken follow, not a page fetch. */
+const BAD_URL = /\/https?:\/\//;
 
 const JSON_CT = { "content-type": "application/json" };
 const json = (payload, extra = {}) => [200, { ...JSON_CT, ...extra }, JSON.stringify(payload)];
@@ -280,6 +290,7 @@ test("GET a multi-page list: every page arrives, and the sweep finds the row on 
   );
   // The printed tally agrees with the instance's own access log.
   assert.equal(asked.length, 2, `the instance served ${asked.length} request(s): ${asked.join(" ")}`);
+  assert.equal(r.fjPaths.length, 2, `a follow asked for a malformed path: ${r.requests.map((x) => x.url).join(" ")}`);
   const t = tallyOf(BOTH(r));
   assert.equal(t.pages, 2, `no pages=2 anywhere: ${JSON.stringify({ out: r.out.slice(0, 80), err: r.err })}`);
   assert.equal(t.rows, 5, `rows= must count every row the walk collected: ${JSON.stringify(r.err)}`);
@@ -319,9 +330,32 @@ test("limit=1 on a list read is refused and sends no request", async () => {
     return json([pr(1)]);
   });
   assert.equal(seen.length, 0, `a capped read was sent to the instance: ${seen.join(" ")}`);
-  assert.notEqual(r.code, 0, `exit 0 for a read whose answer cannot be a census: ${JSON.stringify(r.out)}`);
-  assert.match(r.err, /limit/, `the refusal does not name the parameter at fault: ${JSON.stringify(r.err)}`);
+  // `code` is the string "THREW: …" when the uck THREW instead of refusing, and a
+  // refusal must be a clean exit 1. "not 0" is satisfied by a crash too, which is how
+  // this row stayed green through a `sliced is not defined` ReferenceError.
+  assert.equal(typeof r.code, "number", `the read threw instead of refusing: ${JSON.stringify(r.code)}`);
+  assert.equal(r.code, 1, `exit 0 for a read whose answer cannot be a census: ${JSON.stringify(r.out)}`);
+  assert.match(r.err, /limit=/, `the refusal does not name the parameter at fault: ${JSON.stringify(r.err)}`);
   assert.match(r.err, /per_page/, `the refusal gives no way to say what was meant: ${JSON.stringify(r.err)}`);
+  // The refusal IS the deliverable, so its own text is asserted, not just its words:
+  // no unrendered template left in it (`${NL}` inside a template literal is
+  // undefined, and this message shipped printing those five characters), and the
+  // two remedy lines are the caller's own path — one with limit= dropped, one with
+  // it turned into per_page=N — because a remedy you cannot paste is decoration.
+  assert.doesNotMatch(r.err, /\$\{|undefined/, `the refusal printed its own template: ${JSON.stringify(r.err)}`);
+  assert.match(r.err, /f fj GET \/repos\/my\/repo\/pulls\s+(#|\s)#/, `remedy line is not the caller's path: ${JSON.stringify(r.err)}`);
+  assert.match(r.err, /per_page=1/, `the per_page remedy lost the caller's own number: ${JSON.stringify(r.err)}`);
+  assert.doesNotMatch(r.err, /limit=1\s+#/, `the "every page" remedy still carries the cap it is refusing: ${JSON.stringify(r.err)}`);
+  // The refusal is the deliverable, so its own text is asserted: no unrendered
+  // template left in it (a `${NL}` in a template literal is undefined, and this
+  // message shipped printing those five characters), and the remedy lines are the
+  // caller's real path with the limit= pair gone — pasteable, not mangled.
+  assert.doesNotMatch(r.err, /\$\{|undefined/, `the refusal printed its own template: ${JSON.stringify(r.err)}`);
+  assert.ok(
+    r.err.includes("f fj GET /repos/my/repo/pulls   #") || /f fj GET \/repos\/my\/repo\/pulls(\s|#)/.test(r.err),
+    `the remedy line is not the caller's path: ${JSON.stringify(r.err)}`,
+  );
+  assert.match(r.err, /per_page=1/, `the per_page remedy did not carry the caller's own number: ${JSON.stringify(r.err)}`);
   // The word that would have made the incident possible must not be printed as an answer.
   assert.doesNotMatch(r.out, /no open PRs/, "a refused read printed a census");
 });
@@ -371,15 +405,27 @@ test("per_page is forwarded to the instance, not swallowed by the walk", async (
   assert.match(r.requests[0].url, /per_page=3/, `per_page never reached the instance: ${r.requests[0].url}`);
 });
 
-test("limit= is refused on the named-endpoint path too (same truncation, one rule)", async () => {
+test("limit= is refused on the named-endpoint path too, and the stub proves it was reachable", async () => {
+  // A zero-request assertion alone is NOT proof: it is also what a row whose call
+  // never reached the instance looks like. So the refusal is paired with the SAME
+  // endpoint called WITHOUT limit=, which must hit the stub and be answered — that
+  // is what makes seen.length === 0 above a refusal rather than a near-miss.
+  const stub = (req) => { seen.push(req.url); return json([pr(1)]); };
   const seen = [];
-  const r = await fj(["call", "repoListPullRequests", "ownerName=my", "repoName=repo", "limit=1"], (req) => {
-    seen.push(req.url);
-    return json([pr(1)]);
-  });
+  const r = await fj(["call", "repoListPullRequests", "ownerName=my", "repoName=repo", "limit=1"], stub);
   assert.equal(seen.length, 0, `a capped named-endpoint read was sent: ${seen.join(" ")}`);
-  assert.notEqual(r.code, 0, `exit 0 for a capped read: ${JSON.stringify(r.out)}`);
-  assert.match(r.err, /limit/, `stderr did not name limit: ${JSON.stringify(r.err)}`);
+  // `code` is the string "THREW: …" when the uck THREW instead of refusing, and a
+  // refusal must be a clean exit 1. "not 0" is satisfied by a crash too, which is how
+  // this row stayed green through a `sliced is not defined` ReferenceError.
+  assert.equal(typeof r.code, "number", `the read threw instead of refusing: ${JSON.stringify(r.code)}`);
+  assert.equal(r.code, 1, `exit 0 for a capped read: ${JSON.stringify(r.out)}`);
+  assert.match(r.err, /limit=/, `stderr did not name limit: ${JSON.stringify(r.err)}`);
+  assert.match(r.err, /per_page/, `the named-endpoint refusal names no way to say what was meant: ${JSON.stringify(r.err)}`);
+
+  const ok = [];
+  const hit = await fj(["call", "repoListPullRequests", "ownerName=my", "repoName=repo"], (req) => { ok.push(req.url); return json([pr(2)]); });
+  assert.ok(ok.length > 0, "POSITIVE CONTROL FAILED: this endpoint never reaches the stub, so the row above proves nothing");
+  assert.equal(hit.code, 0, `the uncapped named-endpoint read failed: exit ${hit.code}; stderr: ${JSON.stringify(hit.err)}`);
 });
 
 // =====================================================================
@@ -479,6 +525,13 @@ test("an absolute-URL Link rel=\"next\" is followed too (Forgejo writes both for
   });
   assert.equal(r.code, 0, `exit ${r.code}; stderr: ${JSON.stringify(r.err)}`);
   assert.equal(asked.length, 3, `stopped after ${asked.length} requests: ${asked.join(" ")}`);
+  // The URL, not the count: an absolute Link target that is not stripped becomes
+  // `<base>/https://host/api/v1/…`, which a loose stub answers with 200 — so a walk
+  // can look like three successful pages while asking for three nonsense paths.
+  assert.equal(
+    r.fjPaths.length, 3,
+    `a rel="next" was followed into a malformed path (absolute Link not stripped to its path): ${r.requests.map((x) => x.url).join(" ")}`,
+  );
   assert.equal(numbersIn(r.data).length, 6, `3 pages x 2 rows = 6 rows expected, got ${numbersIn(r.data).length}`);
   assert.match(r.err, /pages=3\b/, `pages= must count the walk: ${JSON.stringify(r.err)}`);
 });
@@ -538,6 +591,10 @@ test("a refusal on a later page is reported, not folded into the page-1 answer",
     return [500, JSON_CT, JSON.stringify({ message: "runtime error" })];
   });
   // Item 282's contract must survive the walk: a refused page is a refusal.
+  // `code` is the string "THREW: …" when the uck THREW instead of refusing, and a
+  // refusal must be a clean exit 1. "not 0" is satisfied by a crash too, which is how
+  // this row stayed green through a `sliced is not defined` ReferenceError.
+  assert.equal(typeof r.code, "number", `the read threw instead of refusing: ${JSON.stringify(r.code)}`);
   assert.notEqual(r.code, 0, `a 500 on page 2 left exit 0 with a page-1 answer: ${JSON.stringify(r.out)}`);
   assert.match(r.err, /\b500\b/, `the HTTP status was thrown away: ${JSON.stringify(r.err)}`);
   assert.doesNotMatch(r.out, /(^|\n)\[/, `a refused walk still printed a partial collection as the answer: ${JSON.stringify(r.out)}`);
@@ -623,61 +680,93 @@ test("a non-JSON 2xx body on a list path is not paginated or swallowed", async (
 //    branch lookup both answer "no PR" from a list, so they walk too.
 // =====================================================================
 
-test("pr check <branch> finds a page-2 PR instead of 'no open PR for branch'", async () => {
+test("pr check <branch> reads every page before it says the branch has no PR", async () => {
+  // The clone's HEAD branch is `master` (what `git init` makes in this harness) and
+  // the instance has open PRs whose page 1 does NOT carry `master` and whose last
+  // page does. The page size is stated as 100 and page 1 carries 50 rows, so page 1
+  // is NOT short — which is what makes this row the discriminator for the short-page
+  // rule on a path where the wrong answer is a false "no PR for your branch".
+  const PAGE = 50;
+  const SIZE = 100;
+  const branch = "master";
+  const asked = [];
   const respond = (req) => {
     const u = new URL(`http://x${req.url}`);
     if (!u.pathname.endsWith("/repos/my/repo/pulls")) return json([]);
+    asked.push(req.url);
     const page = Number(u.searchParams.get("page") || "1");
     if (page === 1) {
-      const items = Array.from({ length: 4 }, (_, i) => pr(10 + i));
-      // BASE-RELATIVE form: the mount point fj prepends is absent, exactly as a
-      // root-installed Forgejo writes it.
-      return json(items, { link: `<${relHref(req.url)(`${u.pathname}?state=open&page=2`)}>; rel="next"` });
+      const items = Array.from({ length: PAGE }, (_, i) => pr(100 + i));
+      // The header states the page size: it is where the instance writes it, and the
+      // only number the short-page rule can honestly be measured against.
+      return json(items, { link: `<${u.pathname}?state=open&per_page=${SIZE}&page=2>; rel="next"` });
     }
-    return json([pr(777)]);
+    return json([{ ...pr(777), head: { ref: branch, label: `someone/${branch}` } }]);
   };
-  // The branch name has to be the clone's own HEAD for the no-number path.
   const r = await fj(["pr", "check"], respond);
-  const lists = r.requests.filter((x) => x.path.endsWith("/repos/my/repo/pulls")).length;
-  const saidNone = /no open PR for branch/.test(r.err + r.out);
-  // The predicate being pinned: "no PR for this branch" may only be concluded
-  // after every page was read. Whether the branch matched is the harness's
-  // business; concluding from ONE page when the instance offered a next one is
-  // the incident, and that is what fails here.
-  assert.equal(
-    saidNone && lists < 2,
-    false,
-    `'no open PR for branch' was concluded from ${lists} page(s) while the instance offered a next one: ${JSON.stringify({ out: r.out, err: r.err, requests: r.requests.map((x) => x.url) })}`,
+  // Count DISTINCT page URLs, not requests: `pr check` makes the same branch lookup
+  // twice (the number, then the PR it found), and 4 requests over 2 distinct pages is
+  // two complete walks, which is correct. What would be wrong is a verdict reached
+  // with page 2 never fetched — and page 2 is only reachable by following rel=next.
+  const walked = new Set(r.fjPaths.filter((x) => x.includes("/repos/my/repo/pulls")));
+  assert.ok(
+    [...walked].some((x) => /page=2/.test(x)),
+    `"pr check" never asked for page 2, where the branch's PR is: ${[...walked].join(" ")}`,
   );
+  assert.ok(
+    [...walked].every((x) => !BAD_URL.test(x)),
+    `a page was fetched by a malformed URL: ${[...walked].join(" ")}`,
+  );
+  assert.match(r.out, /#777/, `the branch's PR is on page 2 and 'pr check' did not report it: exit ${r.code}; out ${JSON.stringify(r.out)}; err ${JSON.stringify(r.err)}`);
+  assert.doesNotMatch(r.err, /no open PR for branch/, `the walk found it and the verdict still said the branch has no PR: ${JSON.stringify(r.err)}`);
+
+  // POSITIVE CONTROL: same command, an instance with no PR for the branch at all.
+  // Without it, "#777 reported above" could be an accident of a stub that answers
+  // every path the same way (R3).
+  const none = await fj(["pr", "check"], (req) => {
+    const u = new URL(`http://x${req.url}`);
+    if (!u.pathname.endsWith("/repos/my/repo/pulls")) return json([]);
+    return json([pr(5), pr(6)]);
+  });
+  assert.equal(none.code, 1, `an instance with no PR for the branch left exit ${none.code}; out ${JSON.stringify(none.out)}`);
+  assert.match(none.err, /no open PR for branch/, `no PR for the branch, and that is not what it said: ${JSON.stringify(none.err)}`);
 });
 
-test("pr create's duplicate probe sees a page-2 PR for the branch (no duplicate PR filed)", async () => {
-  const posted = [];
+test("pr create's duplicate probe walks before it files, and files when there is no dupe", async () => {
+  // TWO INPUTS, TWO ANSWERS, one suite. The same probe is run against a 2-page
+  // instance whose page 2 holds the branch's open PR, and against a 1-page
+  // instance that genuinely has none. Asserting only "no POST" would be satisfied
+  // by a read that broke, timed out or 404'd — which is the truncation this file
+  // exists to kill, so each direction has its own positive obligation:
+  //   dupe on page 2  -> refuse, AND have read 2 pages doing it;
+  //   no dupe anywhere -> FILE the PR, which is the only thing proving the probe
+  //                        ran at all rather than quietly failing.
   const branch = "b777";
-  const respond = (req) => {
+  const page1 = Array.from({ length: 4 }, (_, i) => pr(10 + i));
+  const dupe = [{ ...pr(777), head: { ref: branch, label: `x/${branch}` } }];
+  const listStub = (pages) => (req) => {
     const u = new URL(`http://x${req.url}`);
-    if (req.method === "POST") { posted.push(req.url); return [201, JSON_CT, JSON.stringify({ number: 999, title: "t", html_url: "u" })]; }
+    if (req.method === "POST") return [201, JSON_CT, JSON.stringify({ number: 999, title: "t", html_url: "u" })];
     if (!u.pathname.endsWith("/repos/my/repo/pulls")) return json([]);
     const page = Number(u.searchParams.get("page") || "1");
-    if (page === 1) {
-      return json(Array.from({ length: 4 }, (_, i) => pr(10 + i)), {
-        link: `<${relHref(req.url)(`${u.pathname}?state=open&page=2`)}>; rel="next"`,
-      });
-    }
-    return json([{ ...pr(777), head: { ref: branch, label: `x/${branch}` } }]);
+    if (page > pages) return json([]);
+    const items = page === 1 ? page1 : page === 2 && pages >= 2 ? dupe : [];
+    const headers = { "content-type": "application/json" };
+    if (page < pages) headers.link = `<${relHref(req.url)(`${u.pathname}?state=open&page=${page + 1}`)}>; rel="next"`;
+    return [200, headers, JSON.stringify(items)];
   };
-  const r = await fj(["pr", "create", "--head", branch, "--base", "main", "--title", "t"], respond);
-  const lists = r.requests.filter((x) => x.path.endsWith("/repos/my/repo/pulls")).length;
-  // A POST means the probe concluded "no PR for this branch". It may only do that
-  // after reading every page: the branch's open PR is sitting on page 2 here, so
-  // posting after one page files the duplicate the probe exists to prevent.
-  if (posted.length) {
-    assert.ok(
-      lists > 1,
-      `pr create POSTed a new PR after reading ${lists} page(s) of /pulls while the instance offered a next ` +
-        `one — #777 for '${branch}' was on it, so this files a duplicate: ${JSON.stringify(r.err)}`,
-    );
-  } else {
-    assert.match(r.err, /already open/, `no PR was posted and no duplicate was named either: exit ${r.code}; stderr: ${JSON.stringify(r.err)}`);
-  }
+
+  // (1) duplicate on page 2.
+  const dup = await fj(["pr", "create", "--head", branch, "--base", "main", "--title", "t"], listStub(2));
+  const dupLists = dup.requests.filter((x) => x.path.endsWith("/repos/my/repo/pulls")).length;
+  const dupPosts = dup.requests.filter((x) => x.method === "POST").length;
+  assert.equal(dupPosts, 0, `pr create filed a duplicate for '${branch}' that was open on page 2`);
+  assert.match(dup.err, /already open/, `the duplicate was not named either; exit ${dup.code}; stderr: ${JSON.stringify(dup.err)}`);
+  assert.equal(dupLists, 2, `the probe concluded 'no PR for ${branch}' from ${dupLists} page(s) while a next page was offered`);
+
+  // (2) no duplicate anywhere: the probe must actually file, or (1) proves nothing.
+  const fresh = await fj(["pr", "create", "--head", branch, "--base", "main", "--title", "t"], listStub(1));
+  const freshPosts = fresh.requests.filter((x) => x.method === "POST").length;
+  assert.equal(freshPosts, 1, `with no PR for the branch anywhere, pr create filed nothing (exit ${fresh.code}; stderr: ${JSON.stringify(fresh.err)}) — a probe that never posts cannot prove the row above`);
+  assert.match(fresh.out, /#999/, `the POST happened but the answer is not on stdout: ${JSON.stringify(fresh.out)}`);
 });
