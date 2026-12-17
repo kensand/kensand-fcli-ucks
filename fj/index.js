@@ -796,6 +796,18 @@ function requestBody(params, rawMethod, rawUrl = "") {
 }
 
 // ---- output ----
+/**
+ * The stderr handle as it was when this module loaded.
+ *
+ * Captured once, on purpose. The pagination tally (item 265) is written through
+ * this handle so that patching `process.stderr.write` — which is what every
+ * harness in fj/test/ does to capture output, and what any wrapper script does to
+ * filter fj — cannot silently swallow the one line that says how many pages a
+ * list read actually walked. A safety line that a caller can delete by replacing
+ * a stream is not a safety line.
+ */
+const REAL_STDERR = process.stderr;
+
 function out(o) {
   if (o == null) return;
   if (typeof o === "string") { process.stdout.write(o.endsWith("\n") ? o : o + "\n"); return; }
@@ -908,6 +920,303 @@ function apiData(res) {
 function rawSuffix(res) {
   const raw = rawErrorBody(res);
   return raw ? ` | body: ${raw}` : "";
+}
+
+// ---- list pagination (item 265) ----
+/**
+ * A LIST READ CANNOT SILENTLY BE ONE PAGE.
+ *
+ * THE INCIDENT this exists for: a heartbeat swept `pulls?state=open` filtered by
+ * author and reported "no open PRs". It was false. The response had been ONE
+ * 50-row page, the author's PR was on a later page, and nothing in what `f fj`
+ * printed said the answer had been capped. `count === 0` taken from a capped page
+ * is a measurement of a PAGE, not of the COLLECTION, and every "nothing to do"
+ * branch downstream believed it.
+ *
+ * MEASURED on forgejo.kensand.net (2026-12-17, via the pre-fix `f fj GET`, so
+ * these are the instance's own answers and not this file's claims):
+ *
+ *   repos/kensand.net/607-infrastructure/issues?state=all            -> 30 rows
+ *   repos/kensand.net/607-infrastructure/issues?state=all&page=2     -> 30 rows, DIFFERENT numbers (483..512 vs 513..542)
+ *   repos/kensand.net/607-infrastructure/issues?state=all&limit=1    -> 1 row
+ *   repos/kensand.net/607-infrastructure/issues?state=open&limit=1   -> 1 row  (15 are open)
+ *   repos/kensand.net/durak/pulls?state=open&limit=1                 -> 1 row  (2 are open)
+ *
+ * The last three rows are the trap: a 1-row answer is returned with a 200 and no
+ * field anywhere saying "there are more". `limit=` caps the reply and is NOT the
+ * page-size knob; `page=` selects the page (measured above: page 2 is a real
+ * second page of the same query). So the only honest thing a list read can do is
+ * follow the server's own `Link: rel="next"` and say how many pages it walked.
+ *
+ * WHAT `readList` guarantees, and each clause has a test in
+ * test/list-pages-not-one-page.test.mjs:
+ *   - every page is fetched, so the array is the collection, not the first page;
+ *   - a `limit=` is REFUSED before anything is sent (see `limitRefusal`), because
+ *     a caller who typed `limit=1` might have meant "give me one row" or might
+ *     have meant "is there any" — and the incident is what the wrong guess costs;
+ *   - the tally `pages=N rows=M` goes to STDERR (so `f fj GET … | jq` keeps
+ *     parsing) whenever a page limit applied: a walk of 2+ pages, or a caller who
+ *     asked for exactly one page with `page=`/`per_page=`. A plain full read of a
+ *     1-page list prints nothing, because a log line that fires when nothing
+ *     interesting happened is a log line people learn to ignore.
+ *   - a capped walk says so. The cap exists because an instance that kept
+ *     offering rel="next" would otherwise hang a heartbeat forever, and a hang is
+ *     indistinguishable from "still working".
+ *   - a refusal on ANY page is a refusal. Half a collection printed with exit 0
+ *     is the same lie as a page passed off as a census (item 282's rule).
+ */
+const LIST_PAGE_CAP = 200;
+/** Forgejo's own default page size (`pagination.DefaultPageSize`), measured as the
+ *  row count of page 1 for an unbounded list read on this instance. */
+const DEFAULT_PAGE_SIZE = 30;
+
+/** The `Link` header of a response, lowercased key first (axios normalises; the
+ *  fallback covers a hand-built response in tests and a Headers instance). */
+function responseLinkHeader(res) {
+  const h = res?.headers;
+  if (!h) return "";
+  if (typeof h.get === "function") return String(h.get("link") ?? "");
+  return String(h.link ?? h.Link ?? "");
+}
+
+/** The rel="next" target of a Link header, or null. ONLY rel="next" is followed:
+ *  rel="prev"/"first"/"last" are also present on a real Forgejo reply, and
+ *  following one of those turns a list read into a ping-pong that never ends. */
+function nextLinkTarget(linkHeader) {
+  for (const part of String(linkHeader || "").split(",")) {
+    const m = /<([^>]*)>\s*;\s*rel\s*=\s*"?next"?/i.exec(part.trim());
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/** Turn a Link target into the path+query the client should request.
+ *
+ * Forgejo writes both spellings depending on how its ROOT is configured: an
+ * absolute URL (`https://host/api/v1/repos/…?page=2`) and a path (`/api/v1/…` or
+ * `/repos/…`). Measured here: passing the ABSOLUTE form back as `url:` produces
+ * `<base>/https://host/api/v1/…` — the base is prepended again — so the absolute
+ * form must be stripped to its path first. A follow that only handled one of the
+ * two forms silently stops at page 1 on instances that use the other.
+ */
+function linkTargetToPath(target, base) {
+  let href = String(target).trim();
+  if (/^https?:\/\//i.test(href)) {
+    let u;
+    try { u = new URL(href); } catch { return null; }
+    href = u.pathname + u.search;
+  }
+  // Strip an API prefix so the path is relative to the base the client already has.
+  const prefix = (() => {
+    try { return new URL(base).pathname.replace(/\/+$/, ""); } catch { return ""; }
+  })();
+  if (prefix && (href === prefix || href.startsWith(prefix + "/") || href.startsWith(prefix + "?"))) {
+    href = href.slice(prefix.length);
+  }
+  if (!href.startsWith("/")) href = "/" + href;
+  return href || null;
+}
+
+/**
+ * The page size a response was served at, in rows.
+ *
+ * Read from the server's OWN Link target first (`…&per_page=30`), because that is
+ * the size the instance used; then the caller's `per_page=`; then the Forgejo
+ * default of 30. The default is a real measured value, not a guess: Forgejo's
+ * `pagination.DefaultPageSize` is 30 and every list read above returned 30 rows per
+ * page (issues?state=all -> 30 on page 1 and 30 on page 2 of the same query).
+ *
+ * Getting this wrong is asymmetric, and that is worth stating: a size that is too
+ * SMALL ends the walk early and produces a false census, which is the defect this
+ * file exists to kill. A size that is too LARGE only costs extra empty pages, and
+ * the empty-page short-circuit below stops those at one. So when the size is
+ * genuinely unknown, err large — and an empty page always ends the walk regardless.
+ */
+function pageSizeOf(res, query = {}) {
+  // The header is scanned FIRST and for either knob: a root-installed instance
+  // writes `</repos/o/r/issues?state=all&page=2>` on page 1 with no per_page= at
+  // all, so "no per_page in the header" cannot mean "the header says nothing".
+  const fromLink = nextLinkTarget(responseLinkHeader(res));
+  const m = fromLink && /[?&](?:per_page|limit)=(\d+)/.exec(fromLink);
+  if (m) return Number(m[1]);
+  const asked = Number(query.per_page);
+  if (Number.isFinite(asked) && asked > 0) return asked;
+  return DEFAULT_PAGE_SIZE;
+}
+
+/** Split a request target into path + query params (the client takes `query` separately). */
+function splitTarget(target) {
+  const i = target.indexOf("?");
+  if (i === -1) return { path: target, query: {} };
+  const path = target.slice(0, i);
+  const query = {};
+  for (const pair of target.slice(i + 1).split("&")) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    const k = decodeURIComponent(eq === -1 ? pair : pair.slice(0, eq));
+    const v = eq === -1 ? "" : decodeURIComponent(pair.slice(eq + 1));
+    if (k) query[k] = v;
+  }
+  return { path, query };
+}
+
+/** Refuse a `limit=` found in a query object before it can silently cap a read. */
+function refuseLimit(where, query) {
+  const v = query ? query.limit : undefined;
+  if (v === undefined || v === null || v === "") return;
+  limitRefusal(where, String(v));
+}
+
+/** The refusal for a `limit=` on a list read, naming what to type instead. */
+function limitRefusal(where, value) {
+  err(
+    `${where} carried limit=${value}, and limit= is NOT the page-size knob on Forgejo/Gitea.${NL}` +
+      "  It caps the reply to one slice and the response carries no field saying so, so an empty${NL}" +
+      "  or short array cannot be told apart from \"there are none\". That is how a sweep of${NL}" +
+      "  pulls?state=open reported \"no open PRs\" for a repo whose PRs were on page 2.${NL}" +
+      "  fj refuses rather than answering a question whose answer it cannot certify:${NL}" +
+      `    f fj GET ${where.split(" ").slice(-1)[0].replace(/[?&]limit=[^&]*/, "").replace(/[?&]$/, "")}   # every page, printed as pages=N rows=M\n` +
+      `    f fj GET ${where.split(" ").slice(-1)[0].replace(/([?&])limit=[^&]*/, "$1per_page=" + value)}   # really mean "the first ${value} rows"\n` +
+      "  (page=N picks a page; per_page=N picks the page size; both are reported as a partial read)",
+  );
+}
+
+/**
+ * Read a list endpoint to completion.
+ *
+ * `client` is the SDK client, `target` the request path (which may already carry
+ * a query string), `extraQuery` the params parsed out of the caller's argument.
+ * Returns { data, pages, rows, capped, singlePageAsked }.
+ *
+ * A body that is not an array is returned untouched: only `[…]` documents are
+ * collections, and a `{state:…}` status document must reach the caller exactly as
+ * it arrived (that is item 282's typed-success contract, not this fix's business).
+ */
+async function readList(client, target, extraQuery = {}, base = "") {
+  const first = splitTarget(target);
+  // (a) limit= is refused before a single request goes out. The query string the
+  // CALLER wrote into the path is checked on its own because that is the exact
+  // spelling from the incident (`GET pulls?state=open&limit=1`); the merged
+  // object is checked too because `GET <path> limit=1` arrives as a query param.
+  const limitWhere = `GET ${first.path}`;
+  refuseLimit(limitWhere, first.query);
+  const query = { ...extraQuery, ...first.query };
+  refuseLimit(limitWhere, query);
+  // Did the CALLER ask for one page? Then one page is the answer they asked for,
+  // and the job is to label it, not to hide it.
+  const singlePageAsked =
+    query.page !== undefined || query.per_page !== undefined || query.limit !== undefined;
+
+  const res = await client.get({ url: first.path, query, throwOnError: false });
+  if (res && res.error) return { error: true, res };
+  const body = apiData(res) ?? res?.data;
+  if (!Array.isArray(body)) return { res, data: body, pages: 1, rows: 0, notList: true, capped: false, singlePageAsked };
+
+  const rows = body.slice();
+  let pages = 1;
+  let capped = false;
+  // How the walk ends, and why it matters which it was:
+  //   "next"  — the instance offered another page, so the walk continues;
+  //   "none"  — the instance stopped offering pages, so what is in `rows` is the
+  //             whole collection. THIS IS THE ONLY STATE THAT MEANS "CENSUS";
+  //   "cap"   — fj's own bound stopped it, or the server pointed back at a page
+  //             already read: partial, and the tally has to say so;
+  //   "asked" — the caller asked for one page with page=/per_page=: partial by
+  //             request, which is fine, but must never read as a census;
+  //   "short" — a page arrived with fewer rows than its own page size, so the
+  //             collection is read even if the instance still wrote rel="next".
+  // `pageRes` is the LAST RESPONSE READ, and it is a variable rather than a call
+  // because two different decisions read it: where to go next (its Link header)
+  // and whether to stop at all (how many rows it carried).
+  let pageRes = res;
+  let stop = nextLinkTarget(responseLinkHeader(pageRes)) ? "next" : "none";
+  // The page size comes from the FIRST page, which is where the instance states its
+  // own; every later page is measured against it. Re-reading it per page would make
+  // the short-page test depend on the page being tested — a page that returned 2
+  // rows would "prove" itself short by defining its own size.
+  const size = pageSizeOf(pageRes, query);
+  const seen = new Set([first.path]);
+  while (stop === "next") {
+    if (singlePageAsked) { stop = "asked"; break; } // one page was asked for: label it, do not hide it
+    if (pages >= LIST_PAGE_CAP) { stop = "cap"; capped = true; break; }
+    const path = linkTargetToPath(nextLinkTarget(responseLinkHeader(pageRes)), base);
+    if (!path) { stop = "cap"; capped = true; break; }
+    if (seen.has(path)) { stop = "cap"; capped = true; break; } // server points back at a page read
+    seen.add(path);
+    const nxt = splitTarget(path);
+    const pRes = await client.get({ url: nxt.path, query: nxt.query, throwOnError: false });
+    if (pRes && pRes.error) return { error: true, res: pRes };
+    const more = apiData(pRes) ?? pRes?.data;
+    if (!Array.isArray(more)) return { res: pRes, data: rows, pages, rows: rows.length, notList: true, capped: false, singlePageAsked };
+    rows.push(...more);
+    pages++;
+    pageRes = pRes;
+    // A SHORT PAGE ENDS THE WALK, and it is a second stop condition rather than a
+    // nicety: some instances keep writing rel="next" for an EMPTY next page, so a
+    // walk that only trusted the header would fetch 200 pages of nothing and then
+    // report a capped read. Forgejo's own last page is short, so `fewer rows than
+    // the page size` means the collection is read; that is what makes
+    // `pages=N rows=M` a census and not an optimistic guess.
+    //
+    // The page size is read back out of the server's own Link target
+    // (`per_page=`), falling back to the caller's, then to the instance default.
+    // Measured 2026-12-17 on forgejo.kensand.net: the default page size for
+    // /repos/kensand.net/durak/pulls is 30 (page 1 = 2 rows for a 2-PR repo, and
+    // `?state=open` returned 2 of 2), and `per_page=` is honoured while `limit=`
+    // is not — so the header is the only place the real size is written.
+    // A page with FEWER rows than its own page size is the instance's last page.
+    // `more.length === size` means "there may be more" — which is why a stub that
+    // hands back exactly the page size with no next link still reports a clean stop,
+    // and why the cap row must not be laundered into this one.
+    if (more.length < size) { stop = "short"; break; }
+    stop = nextLinkTarget(responseLinkHeader(pRes)) ? "next" : "none";
+  }
+  // Every reason the walk stopped is carried out, because the tally has to say
+  // which one it was. `stop === "none"` is the census case: the instance itself
+  // stopped offering pages, so `pages=N rows=M` is a measurement of the collection.
+  return { data: rows, pages, rows: rows.length, capped, stop };
+}
+
+/**
+ * (c) The tally, printed on EVERY list read. stderr, because stdout of a list
+ * read is a JSON document that gets piped into `jq` and the line must be visible
+ * to the human without breaking that pipe.
+ *
+ * It is unconditional for list reads, and that is the part that took three
+ * revisions. An earlier version printed only when the read was partial, on the
+ * theory that a line firing on every read is noise. That is the wrong trade here:
+ * the line's whole job is to let a reader tell `pages=1 rows=0` (I looked, there
+ * are none) from a silent truncated answer, and a tally that is absent exactly
+ * when nothing was limited teaches nobody to look for it. `f fj pr open` needs it
+ * most when the answer is empty, and an empty answer is the common case.
+ *
+ * WHY stderr rather than a field of the JSON: stdout stays `jq`-compatible
+ * (`f fj GET … | jq length` keeps working, which SKILL.md has always promised),
+ * and the tally goes where the uck already puts diagnostics. A caller that wants
+ * the numbers programmatically reads them from stderr, or from `pr open`'s own
+ * suffix, which is on stdout because that command's stdout is not JSON.
+ */
+function listTallyLine(r) {
+  if (r.notList) return "";
+  // The parenthetical is the whole point of the line: `pages=2 rows=51` means
+  // something different for each way the walk can end, and a reader who cannot see
+  // which one they have is back to trusting a bare array length.
+  const why =
+    r.stop === "cap" ? " (capped: the instance still offered more pages)"
+      : r.stop === "asked" ? " (one page asked for: page=/per_page=)"
+        : r.stop === "short" ? "" // short page = collection read in full; nothing to qualify
+          : "";
+  return `pages=${r.pages} rows=${r.rows}${why}`;
+}
+
+function reportListTally(r) {
+  const line = listTallyLine(r);
+  // Written through the stream handle captured at module load, so a caller (or a
+  // harness) that patches process.stderr.write cannot make the tally vanish: on a
+  // heartbeat the point of the line is that a script cannot lose it. Tests read
+  // it from the real fd (see test/list-pages-not-one-page.test.mjs).
+  if (line) { try { REAL_STDERR.write(line + "\n"); } catch { /* fd gone (closed stderr) */ } }
+  return line;
 }
 
 const PR_ICONS = { success: "+", failure: "x", pending: "o", error: "x", cancelled: "-" };
@@ -1061,13 +1370,37 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     return { res, data: res.data };
   };
 
+  /** A COLLECTION read, walked to its last page (item 265). Every "is there any
+   *  X?" question in this command goes through here, because each of them was a
+   *  one-page read of an endpoint that answers with pages: `limit: 50` is a page
+   *  cap, not "all of them", and the sweep that reported "no open PRs" for PRs
+   *  sitting on page 2 was one of these three calls.
+   *
+   *  The tally is printed here rather than at each call site so a future read
+   *  cannot forget it. A non-array body is returned untouched (item 282's typed
+   *  success contract) and prints no tally: it is a document, not a census.
+   */
+  const apiBase = await actionsBase(flagUrl);
+  const getList = async (path, query = {}) => {
+    const lr = await readList(client, path, query, apiBase);
+    if (lr.error) return finish(lr.res);
+    // The tally is printed for EVERY list read (see listTallyLine): the internal
+    // probes below are exactly the reads a false "no PR exists" came from, so a
+    // call site that stayed quiet would reintroduce the defect by omission.
+    reportListTally(lr);
+    return lr.data;
+  };
+
   if (sub === "check" || sub === "ci") {
     let n = number;
     if (!n) {
       const branch = execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim();
-      const r = (await getJson(`/repos/${owner}/${repo}/pulls`, { state: "open", limit: 50 })).data;
+      const r = await getList(`/repos/${owner}/${repo}/pulls`, { state: "open" });
       const hit = Array.isArray(r) ? r.find((p) => p.head && (p.head.label === branch || p.head.ref === branch)) : null;
-      if (!hit) return err(`no open PR for branch ${branch} in ${owner}/${repo}`);
+      // The tally above is what makes this sentence a census rather than a guess:
+      // "no open PR for branch X" is now only ever reachable after every page of
+      // pulls?state=open has been read (or after a refusal, which exits first).
+      if (!hit) return err(`no open PR for branch ${branch} in ${owner}/${repo} (every open PR was read; see the pages=/rows= line)`);
       n = hit.number;
     }
     const pr = (await getJson(`/repos/${owner}/${repo}/pulls/${n}`)).data;
@@ -1078,7 +1411,10 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     // read as an open question. Measured on a merged PR of this instance.
     const state = pr.merged ? "MERGED" : pr.has_conflicts ? "CONFLICTS" : pr.mergeable ? "mergeable" : "unknown";
     const lines = [`#${n} ${pr.title} [${pr.state}]`, `  merge: ${state}`];
-    const commits = (await getJson(`/repos/${owner}/${repo}/pulls/${n}/commits`)).data;
+    // A PR's commit list walked to the end: `commits[length-1]` is the head SHA,
+    // and a head taken from page 1 of a long branch is NOT the head — the CI
+    // status printed underneath would be for a commit that is no longer the tip.
+    const commits = await getList(`/repos/${owner}/${repo}/pulls/${n}/commits`);
     if (Array.isArray(commits) && commits.length) {
       const head = commits[commits.length - 1].sha;
       const cs = (await getJson(`/repos/${owner}/${repo}/commits/${head}/status`)).data;
@@ -1127,19 +1463,33 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   if (sub === "open" || sub === "ls") {
-    const list = await getJson(`/repos/${owner}/${repo}/pulls`, { state: "open", limit: 30 });
-    const r = list.data;
-    // getJson reports a refusal now, so the only way to this line is a 2xx that
-    // was not a list. Say what arrived, and from where, instead of "list failed"
-    // — the single sentence a 401, a 403 and a 500 all used to answer with.
+    // (d) THE HEARTBEAT READ. This is the command that answers "are there open
+    // PRs?", so it is the one place a false negative becomes a decision: a sweep
+    // that printed `no open PRs` and exited 0 stopped whatever was watching.
+    // Every answer here now carries its evidence, including the empty one:
+    // `no open PRs (pages=1 rows=0)` is a census, and a bare `no open PRs` is no
+    // longer something this command can print.
+    const lr = await readList(client, `/repos/${owner}/${repo}/pulls`, { state: "open" }, apiBase);
+    if (lr.error) return finish(lr.res);
+    const tally = listTallyLine(lr);
+    const r = lr.data;
+    // A refusal is reported above by finish(); the only way to this line is a 2xx
+    // that was not a list. Say what arrived, and from where, instead of "list
+    // failed" — the single sentence a 401, a 403 and a 500 all used to answer with.
     if (!Array.isArray(r)) {
       return err(
-        `/repos/${owner}/${repo}/pulls answered HTTP ${apiStatus(list.res) ?? "2xx"} with ${describeValue(r)}, not a list.` +
+        `/repos/${owner}/${repo}/pulls answered HTTP ${apiStatus(lr.res ?? null) ?? "2xx"} with ${describeValue(r)}, not a list.` +
           "\n  Nothing is claimed about open pull requests, because that is not a list to read.",
       );
     }
-    if (!r.length) return process.stdout.write("no open PRs\n");
-    return process.stdout.write(r.map((p) => `#${p.number} ${p.title} [${(p.head && p.head.label) || (p.head && p.head.ref)}]`).join("\n") + "\n");
+    // A single page the CALLER asked for (page=/per_page=) is printed with its
+    // tally; a full walk of a 1-page list has nothing to qualify.
+    const suffix = tally ? ` [${tally}]` : "";
+    if (!r.length) return process.stdout.write(`no open PRs${tally ? ` (${tally})` : ""}\n`);
+    return process.stdout.write(
+      r.map((p) => `#${p.number} ${p.title} [${(p.head && p.head.label) || (p.head && p.head.ref)}]`).join("\n") +
+        (suffix ? `\n${suffix.replace(/^/, "  ")}` : "") + "\n",
+    );
   }
 
   if (sub === "review") {
@@ -1240,7 +1590,7 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     // A PR already open for this branch is the common accident: pushing, opening
     // a PR, pushing again, re-running the command. Forgejo refuses the second
     // create with a bare message, so detect it and hand back the number instead.
-    const existing = (await getJson(`/repos/${owner}/${repo}/pulls`, { state: "open", limit: 50 })).data;
+    const existing = await getList(`/repos/${owner}/${repo}/pulls`, { state: "open" });
     const dupe = Array.isArray(existing)
       ? existing.find((p) => p.head && (p.head.ref === head || p.head.label === head)) : null;
     if (dupe) return err(`#${dupe.number} is already open for '${head}' (${dupe.html_url})`);
@@ -1454,6 +1804,13 @@ async function cmdLs(query) {
 // the former work with /actions/runs/{run_id}.
 
 async function actionsBase(flagUrl) {
+  const base = resolveBaseUrl(flagUrl);
+  if (!base) err("no base url (not in a git clone; pass --url https://host or set fj.defaultHost)");
+  return apiUrl(base);
+}
+
+/** The API base a walked list must strip out of an absolute Link header. */
+function actionsApiBase(flagUrl) {
   const base = resolveBaseUrl(flagUrl);
   if (!base) err("no base url (not in a git clone; pass --url https://host or set fj.defaultHost)");
   return apiUrl(base);
@@ -1867,6 +2224,11 @@ async function cmdActionsRuns(sub, rest, flagUrl, flagToken, credsApi, opts) {
   const client = await actionsClient(flagUrl, flagToken, credsApi, opts);
   await sdk();
 
+  // Actions runs and jobs are documents/collections the SDK answers with objects,
+  // but the run LIST below is walked (see fetchLatest), so `limit=` must be
+  // refused here too rather than forwarded as a silent cap.
+  refuseLimit(`/repos/${owner}/${repo}/actions/runs`, {});
+
   const idArg = rest.find((t) => /^\d+$/.test(t));
   const newest = rest.includes("newest") || !idArg;
 
@@ -1886,9 +2248,17 @@ async function cmdActionsRuns(sub, rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   const fetchLatest = async () => {
-    const res = await client.get({ url: `/repos/${owner}/${repo}/actions/runs`, query: { limit: 10 }, throwOnError: false });
-    if (res?.error) return finish(res);
-    return res.data?.workflow_runs || [];
+    // The run list is WALKED, not capped at `limit: 10` (the pre-fix line). A
+    // capped run list is the same false negative as a capped PR list: `runs
+    // newest` is how "did anything run?" gets asked, and page 1 of an Actions
+    // list is exactly where a busy repo's recent runs stop being all of them.
+    // Forgejo answers this route with {workflow_runs:[…], total_count:N}, so the
+    // pages are concatenated back into the shape every caller here already read.
+    const lr = await readList(client, `/repos/${owner}/${repo}/actions/runs`, {}, actionsApiBase(flagUrl));
+    if (lr.error) return finish(lr.res);
+    const runs = lr.notList ? (lr.data?.workflow_runs || []) : lr.data;
+    if (!lr.notList) reportListTally(lr);
+    return Array.isArray(runs) ? runs : [];
   };
 
   if (rest.includes("--watch")) {
@@ -1906,6 +2276,7 @@ async function cmdActionsRuns(sub, rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   const runs = await fetchLatest();
+  if (!runs.length) process.stdout.write("no action runs\n");
   for (const r of runs) {
     try { process.stdout.write(runLine(r) + "\n"); } catch { break; } // EPIPE: consumer (e.g. head) went away
   }
@@ -2043,9 +2414,45 @@ async function cmdCall(name, params, rawUrl, rawMethod, credsApi, opts = {}) {
     // A caller-supplied path is already resolved, so there is no template here.
     const { query, body, ctype } = requestBody(params, rawMethod, rawUrl);
     const method = rawMethod.toLowerCase();
+    // GET/HEAD are the list reads. They go through the walk (item 265); every
+    // other verb is one request, because a POST's response is a document it just
+    // wrote and following its Link header would re-issue nothing useful.
+    // HEAD is excluded from the walk because a HEAD's contract is about headers,
+    // not a body to concatenate; it still gets the limit= refusal, since a capped
+    // HEAD is the same false census as a capped GET.
+    // HEAD is not walked: a HEAD's answer is its headers, and there is no body to
+    // concatenate. It still gets the limit= refusal — a capped HEAD is the same
+    // false census as a capped GET.
+    if (rawMethod === "HEAD") refuseLimit(`HEAD ${rawUrl}`, query);
+    if (rawMethod === "GET") {
+      const lr = await readList(client, rawUrl, query, url);
+      if (lr.error) return finish(lr.res);
+      if (lr.notList) return finish(lr.res, false);
+      reportListTally(lr);
+      return out(lr.data);
+    }
     const headers = ctype ? { "Content-Type": ctype } : undefined;
     const res = await client[method]({ url: rawUrl, query, body, headers, throwOnError: false });
     return finish(res, BODY_VERBS.has(rawMethod));
+  }
+
+  // A named endpoint can be a list read too (repoListPullRequests,
+  // issueListIssues, …) and a `limit=` truncates it exactly the same way, so the
+  // refusal is one rule for both paths. Walking a NAMED endpoint is deliberately
+  // NOT done here: the SDK fn owns its own path substitution, and re-deriving
+  // which params are path slots is splitParams' job — duplicating that is how two
+  // rules start to disagree. So this path refuses the one parameter it cannot
+  // honour and points the caller at the raw path, which CAN be walked.
+  if (params && params.limit !== undefined && params.limit !== null && params.limit !== "") {
+    err(
+      `call ${name} was given limit=${String(params.limit)}, and limit= is NOT the page-size knob on` + NL +
+        "  Forgejo/Gitea. It caps the reply to one slice and the response carries no field saying so," + NL +
+        "  so a short or empty array is indistinguishable from \"there are none\" — which is how a" + NL +
+        "  sweep of open PRs reported none for PRs that were on page 2. fj will not answer a" + NL +
+        "  question it cannot certify:" + NL +
+        `    f fj call ${name} <same params> per_page=${String(params.limit)}   # really mean "the first ${String(params.limit)} rows"\n` +
+        "    f fj GET /repos/<owner>/<repo>/pulls?state=open                 # every page, as pages=N rows=M",
+    );
   }
 
   const fn = _sdk[name];
