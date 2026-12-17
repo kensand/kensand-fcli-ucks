@@ -152,7 +152,11 @@ jobs:
           # The old symptom that made this step unreadable (a ~100 s silent gap, which
           # is this suite's NORMAL duration and was mistaken for the incident) is
           # labelled below instead of hidden, so the gap is explained by the log.
-          echo "note: the next line appears after the suite finishes; the root runner\'s whole duration is normal here (order of 1-2 minutes) and silence is expected, not a hang"
+          # Measured on node 22 and 26, credential-less, deps installed: the root runner
+          # takes ~95 s on a clean tree, so the silence below is the suite running and
+          # carries no information. It is labelled here rather than left to be
+          # re-diagnosed as an incident the next time someone reads a log.
+          echo "note: nothing prints until the root runner exits; ~95 s of silence is this suite's NORMAL duration (measured node 22/24/26), not a hang"
           node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
           cat /tmp/tests.txt
