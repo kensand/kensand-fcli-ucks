@@ -232,6 +232,11 @@ function main() {
   // thing on screen. Counts are printed even when zero, because "0" is the
   // answer to "did anything run?" and an omitted row is how that gets missed.
   const order = ["PASS", "SKIPPED", "INCOMPLETE", "MISSING", "FAIL", "UNRUNNABLE", "TIMEOUT", "NO-TESTS"];
+  // NOT gated on wantQuiet, unlike the per-suite noise above it. `--quiet` exists to
+  // drop child TAP, and this summary is the part of this file some caller grades
+  // rather than reads: the workflow's next step parses counts out of it, so
+  // suppressing it under --quiet makes a quiet run ungradeable and a gate that reads
+  // it silently reads nothing.
   process.stdout.write(`\n${"=".repeat(72)}\nPER-UCK SUMMARY  (${rows.length} uck(s) considered)\n${"=".repeat(72)}\n`);
   for (const r of rows) {
     process.stdout.write(`  ${r.status.padEnd(11)} ${String(r.uck).padEnd(12)} ${r.note ?? ""}\n`);
@@ -254,8 +259,16 @@ function main() {
     .filter((s) => !["PASS", "SKIPPED", "NO-TESTS", "INCOMPLETE"].includes(s))
     .reduce((n, s) => n + (tally[s] ?? 0), 0);
 
+  // `considered:` belongs in this sentence and nowhere else. `blocking: 0` is a
+  // satisfied assertion; "8 suites ran" is a satisfied assertion of the same kind,
+  // and neither says how many there were to run. A gate that reads only the number
+  // that passed cannot tell "8 ran" from "8 ran and 7 stopped being discovered", so
+  // a uck whose test/ directory vanished — renamed, moved, or deleted — would raise
+  // the green it already prints. Denominator printed next to numerator is the whole
+  // fix; nothing here decides what the number should be, because that number is a
+  // policy claim about the repo and this file's job is to make the question answerable.
   process.stdout.write(
-    `\nsuites that ACTUALLY RAN: ${ran}${skipped ? `; skipped with a printed reason: ${skipped}` : ""}${incomplete ? `; ran but INCOMPLETE (skipped rungs): ${incomplete}` : ""}; blocking: ${blockers}\n`,
+    `\nsuites that ACTUALLY RAN: ${ran} of ${rows.length} considered${skipped ? `; skipped with a printed reason: ${skipped}` : ""}${incomplete ? `; ran but INCOMPLETE (skipped rungs): ${incomplete}` : ""}; blocking: ${blockers}\n`,
   );
 
   // NO-TESTS is reported but does not fail the run: ten of these ucks are

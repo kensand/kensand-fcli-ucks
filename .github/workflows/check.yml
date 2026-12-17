@@ -128,6 +128,31 @@ jobs:
           # logs into.
           export HOME=/tmp/f-ci-home
           mkdir -p "$HOME"
+          # Redirect, and do NOT pipe. Piping was my first attempt here and it is
+          # wrong in a way that cost a day: with stdout a pipe, this repo's root
+          # runner's output is NOT reproducible. Measured in node:22 as a uid with no
+          # credential store, three downstream readers over identical content:
+          #   > file     158364 bytes, ends on the summary line
+          #   | tee       65949 bytes (2>&1: 74141), ends mid-token on
+          #               "...no wrong-instance log is saved\nok"
+          #   | cat       80602 bytes
+          #   | node -e   65949 bytes
+          # Three sizes and two different truncation points for bytes that do not
+          # depend on the reader, so the cut is on the writer's side — a write to a
+          # full pipe in a tree that is producing output faster than the reader
+          # drains it. Whatever the precise kernel/node split, the consequence for a
+          # CI gate is not a style preference: the next step parses that file, so a
+          # pipe hands a gate an artifact with the summary missing, and it fails
+          # saying the runner printed nothing, which is a lie about the run.
+          #
+          # The cost of redirect is that a killed run leaves no log. That is the
+          # honest outcome and it is now said out loud rather than inferred from a
+          # missing table — step 'the test step proved something' distinguishes
+          # "no exit status recorded, it never finished" from "it ran and said X".
+          # The old symptom that made this step unreadable (a ~100 s silent gap, which
+          # is this suite's NORMAL duration and was mistaken for the incident) is
+          # labelled below instead of hidden, so the gap is explained by the log.
+          echo "note: the next line appears after the suite finishes; the root runner\'s whole duration is normal here (order of 1-2 minutes) and silence is expected, not a hang"
           node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
           cat /tmp/tests.txt
@@ -172,13 +197,35 @@ jobs:
           # "suites that ACTUALLY RAN: N" is the line the whole change exists to print.
           ran=$(sed -n 's/.*suites that ACTUALLY RAN: \([0-9]\+\).*/\1/p' /tmp/tests.txt)
           test -n "$ran" || { echo "the root runner printed no 'suites that ACTUALLY RAN' line"; exit 1; }
+          # A parse that yields garbage must not reach an arithmetic comparison:
+          # `[ -le "" ]` errors and, depending on how the shell reports it, can leave the
+          # step green. Every number this step grades is checked to BE a number first.
+          case "$ran" in (*[!0-9]* | "") echo "'suites that ACTUALLY RAN' did not yield a number: $ran"; exit 1;; esac
+          # The denominator, graded. `blocking: 0` alone is the dangerous half of the
+          # vocabulary: it reads the same whether 8 of 8 ran or 8 of 15 did, and the
+          # second case is what you get when a uck's test/ directory stops existing —
+          # renamed, moved, or deleted. The root runner calls that NO-TESTS, which is
+          # reported and deliberately non-blocking, because ten of these ucks are
+          # zero-dependency CLIs with no tests yet. So the number of suites that stopped
+          # being discovered is compared against what main recorded, and a rise fails.
+          # The floor lives in the workflow, not in run-all.mjs, on purpose: "how many
+          # ucks must have tests" is a decision about this repository, so adding a test
+          # directory should move one number here rather than edit a runner's policy.
+          considered=$(sed -n 's/.*suites that ACTUALLY RAN: [0-9]\+ of \([0-9]\+\) considered.*/\1/p' /tmp/tests.txt)
+          test -n "$considered" || { echo "the root runner printed no 'of N considered' denominator — this step cannot grade collection"; exit 1; }
+          ntests=$(sed -n 's/.*NO-TESTS=\([0-9]\+\).*/\1/p' /tmp/tests.txt | head -1); ntests=${ntests:-0}
+          case "$ntests" in (*[!0-9]* | "") echo "the tally did not yield a NO-TESTS count: '$ntests'"; exit 1;; esac
+          case "$considered" in (*[!0-9]* | "") echo "the denominator is not a number: '$considered'"; exit 1;; esac
+          baseline=7
+          echo "collection: $ran of $considered suites ran; $ntests with no test/ directory (baseline $baseline)"
+          test "$ntests" -le "$baseline" || { echo "collection regressed: $ntests uck(s) have no test/ directory, baseline $baseline (of $considered considered). A suite that stops existing is not a green run — restore the tests, or lower this baseline in the same commit that removes them"; exit 1; }
           test "$ran" -ge 1 || { echo "zero suites ran: the test step is vacuous"; exit 1; }
-          # INCOMPLETE is reported rather than blocking, so say on the record what a green
+          # INCOMPLETE is reported
           # run here did NOT check; otherwise this step certifies more than it measured.
           inc=$(sed -n 's/.*ran but INCOMPLETE (skipped rungs): \([0-9]\+\).*/\1/p' /tmp/tests.txt)
           if [ -n "$inc" ] && [ "$inc" -ge 1 ]; then
             echo "NOTE: $inc uck(s) ran but skipped rungs this box cannot check — green here does NOT mean fully verified"
           fi
-          echo "confirmed: $ran uck suite(s) really executed"
+          echo "confirmed: $ran of $considered uck suite(s) really executed"
 
       # Deps are gitignored here, so this is the only place a clean install is proven.
