@@ -104,6 +104,19 @@ f fj GET   repos/<org>/<repo>/issues            '{"state":"open"}'        # GET 
   too.** The error line carries the HTTP status and the raw response body, so a 403
   (you may not) and a 422 (wrong shape) are not the same sentence, and a proxy's HTML
   error page is not reported as `request failed`.
+- **A refused READ is reported the same way** (fixed 2026-12-16, item 282). Empty stdout
+  means one thing only: the instance answered 2xx and had no rows. A 401/403/404/500 on
+  `pr open`, `pr ls`, `pr check`, `pr status` or their CI sub-requests is one `f: API
+  error … (HTTP <status>)` line on stderr and exit 1 — it is no longer flattened into
+  `list failed` / `not found`, and it can no longer print a healthy-looking header with
+  exit 0. So a caller distinguishes the two states by **exit code first** (`$? 0` = the
+  answer is on stdout, `$? 1` = the answer is on stderr), and never by whether stdout is
+  empty: `f fj pr open` printing `no open PRs` and exit 0 is a real empty result, while
+  silence plus exit 1 is a refusal. Until that fix the verbs read a body that
+  `makeClient` had deliberately left as a STRING, so a real 200 list answered
+  `list failed` (exit 1) and a real 200 status answered `undefined: undefined`
+  (exit 0) — both directions of that confusion are pinned by
+  `test/read-error-not-empty.test.mjs`.
 - **POST/PUT/PATCH with nothing to send is a usage error, not a request.** With no
   argument — or `{}`, `{"body":null}`, `{"body":""}` — the SDK fires the request
   anyway, the instance answers 201 with the UNCHANGED object, and `f fj` exits 0.

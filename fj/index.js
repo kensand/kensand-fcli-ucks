@@ -358,22 +358,55 @@ async function makeClient(url, token) {
   // form the SDK's own README documents) and `Bearer <pat>`; verified against
   // this instance with each. `token` is used.
   if (token) cfg.headers = { Authorization: "token " + token };
-  // Keep the response body as text for a status axios treats as an error.
+  // The ERROR body stays text; the SUCCESS body keeps its JSON type. One
+  // transformResponse, both halves, because the single global
+  // `responseType: "text"` this used to set could not tell them apart.
   //
-  // Without this, axios parses a JSON error body into an object before the SDK
-  // can see it, and the SDK hands back only `e.response.data` (`e.error`), so
-  // every reader below has one field to work with: the server's `message`.
-  // Forgejo's 422 bodies carry more than that -- `{errors:[…], message, url}` --
-  // and the extra entries are the difference between "your body shape was
-  // rejected" and "you lack permission". A proxy or an HTML error page parses
-  // to nothing at all, which is why `rawErrorBody` keeps the text too.
+  // Why text was wanted (and 51a72dd was right to want it): axios parses a JSON
+  // error body into an object before the SDK sees it, and the SDK hands back
+  // `e.error = e.response?.data ?? {}` (dist/client/index.js), so a reader would
+  // have the server's `message` and nothing else. Forgejo's 422 bodies carry
+  // `{errors:[…], message, url}` — the entries that separate "your body shape
+  // was rejected" from "you lack permission" — and a firewall page or a proxy
+  // 502 parses to nothing at all. `rawErrorBody` needs the bytes.
   //
-  // `throwOnError:false` still returns the same AxiosError with the same keys;
-  // only `e.response.data` gains a type, and every reader of it reads a string.
+  // What it cost, measured 2026-12-16: `responseType` is set on the CONFIG, so
+  // it is not a rule about error bodies, it is a rule about every body. Each
+  // verb's own success reader then had to re-derive a type that axios had been
+  // told to destroy, and each chose differently:
   //
-  // A caller that needs the bytes, not the text, says so per request: axios
-  // takes `responseType` from the request options too, and the log download
-  // passes "arraybuffer", so this default never touches binary responses.
+  //   the raw <METHOD> <path> path  passed the body straight to out(), which
+  //                                 writes a string verbatim — so a piped
+  //                                 `f fj GET …/pulls | jq` saw valid JSON and
+  //                                 exit 0. This is why the raw path looked fine.
+  //   pr open / pr ls               `Array.isArray(r)` on a STRING -> false,
+  //                                 `err("list failed")`: EVERY successful list
+  //                                 looked like a broken answer.
+  //   pr check / pr status          read `.message` / `.state` off a STRING ->
+  //                                 always undefined, so a real 2xx printed
+  //                                 `undefined: undefined` and `ci: undefined`
+  //                                 and exited 0.
+  //
+  // Both directions of the invariant broke from this one line: a success read as
+  // an error, and an error read as an empty success. Fixing a symptom per verb
+  // would leave the shared premise intact, so this fixes the premise.
+  //
+  // transformResponse runs for any 2xx whose reply passes axios's validateStatus
+  // (its default: 2xx), so this is the success arm. `status` is on the response
+  // axios builds, not on what this returns, so the arm cannot be guessed from a
+  // key of the body — a 200 whose document is the string "{}" still prints `{}`.
+  // A non-2xx rejects before it, and axios leaves that body as the text
+  // responseType asked for. A caller that needs BYTES (the Actions log download)
+  // says so per request: axios takes `responseType` from the request options too
+  // and that call passes "arraybuffer", so it never reaches this transform.
+  cfg.transformResponse = [
+    (data, headers) => {
+      if (typeof data !== "string") return data;
+      const ctype = String(headers?.["content-type"] ?? headers?.["Content-Type"] ?? "");
+      if (!/json/i.test(ctype)) return data;
+      try { return JSON.parse(data); } catch { return data; }
+    },
+  ];
   cfg.responseType = "text";
   return _clientMod.createClient(_clientMod.createConfig(cfg));
 }
@@ -905,9 +938,28 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
   const numberArg = rest.find((t) => /^\d+$/.test(t));
   const number = numberArg ? Number(numberArg) : null;
 
+  // Every read below is one response object away from `finish`, and that is the
+  // whole point. This used to end with
+  //
+  //     if (res?.error) return { res, data: res.data };
+  //     return { res, data: res.data };
+  //
+  // — the same value on both arms, so the guard decided nothing and a refusal
+  // travelled on into the callers as just another body. Each caller then
+  // pattern-matched the wreckage: `pr check` asked for `.message` and said "not
+  // found"; `pr open` asked whether it was an array and said "list failed". Both
+  // happened to exit 1, and both threw the HTTP status away — a 401 (a broken
+  // credential), a 403 (no access to a private repo) and a 500 (the instance is
+  // down) all arrived here as "not found". `pr status` and the CI block of `pr
+  // check` read `.state`, which a refusal does not carry, so on those two paths a
+  // refused request printed a healthy-looking answer and exited 0.
+  //
+  // A non-2xx is not a body. Report it the way every other path in this uck
+  // already reports it — one line on stderr with the status and the server's own
+  // bytes, exit non-zero — and keep empty stdout for a genuine empty 2xx.
   const getJson = async (url, query) => {
     const res = await client.get({ url, query, throwOnError: false });
-    if (res?.error) return { res, data: res.data };
+    if (res && res.error) return finish(res);
     return { res, data: res.data };
   };
 
@@ -977,8 +1029,17 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
   }
 
   if (sub === "open" || sub === "ls") {
-    const r = (await getJson(`/repos/${owner}/${repo}/pulls`, { state: "open", limit: 30 })).data;
-    if (!Array.isArray(r)) return err(`list failed`);
+    const list = await getJson(`/repos/${owner}/${repo}/pulls`, { state: "open", limit: 30 });
+    const r = list.data;
+    // getJson reports a refusal now, so the only way to this line is a 2xx that
+    // was not a list. Say what arrived, and from where, instead of "list failed"
+    // — the single sentence a 401, a 403 and a 500 all used to answer with.
+    if (!Array.isArray(r)) {
+      return err(
+        `/repos/${owner}/${repo}/pulls answered HTTP ${apiStatus(list.res) ?? "2xx"} with ${describeValue(r)}, not a list.` +
+          "\n  Nothing is claimed about open pull requests, because that is not a list to read.",
+      );
+    }
     if (!r.length) return process.stdout.write("no open PRs\n");
     return process.stdout.write(r.map((p) => `#${p.number} ${p.title} [${(p.head && p.head.label) || (p.head && p.head.ref)}]`).join("\n") + "\n");
   }
