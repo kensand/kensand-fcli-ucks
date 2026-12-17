@@ -923,19 +923,117 @@ function prStatusLines(s) {
   return lines;
 }
 
+// Flags `pr` reads that TAKE an operand. Listed because "which token is the PR
+// number" and "which token is the event" are both answered by scanning argv for
+// a shape, and a flag's VALUE has to be excluded from that scan or a repo named
+// `2024/o` or a body of "approve" becomes an operand.
+const PR_VALUE_FLAGS = ["-m", "--style", "--head", "--base", "--title", "--body", "--body-file", "-b"];
+
+/** Index of `flag` in argv, or -1. Position never matters; only identity does. */
+function prFlagIndex(rest, flag) {
+  return rest.indexOf(flag);
+}
+
+// Is this token one of mine? Two questions, deliberately not merged.
+//
+//   PR_VALUE_FLAGS — flags `pr` reads that take an operand. Used to decide what
+//   may legitimately sit next to a flag, so an OPERAND is never mistaken for a
+//   PR number or a review event.
+//   KNOWN_FLAGS    — everything register() consumes globally (--url, --token,
+//   --wait, --timeout) on top of those. Used to decide when a flag's operand is
+//   MISSING: `--style --repo o/r` has no style, and `--style -x` has no style
+//   either. Both must be refused, because the alternative is sending the flag's
+//   NAME to the server as the value — measured pre-fix, `pr merge 12 --style
+//   --repo o/r` printed `merged #12 (--repo)` at exit 0 and POSTed Do:"--repo".
+const KNOWN_FLAGS = [...PR_VALUE_FLAGS, "--repo", "--url", "--token", "--wait", "--timeout", "--job", "--out"];
+
+function isKnownFlag(t) {
+  return KNOWN_FLAGS.includes(t);
+}
+
+/**
+ * The operand of `flag`, found in any position, or undefined when the flag was
+ * not typed. A dangling flag (no operand, or another flag next) is REFUSED rather
+ * than inferred: `--style --repo o/r` used to make "--repo" the merge style and
+ * send it to the server, and `pr create --title` at the end of a line used to
+ * silently fall back to inferring a title from a branch that may not exist.
+ * `{ present: true }` distinguishes "typed with an empty operand" from "absent".
+ */
+function prFlag(rest, flag, { present = false } = {}) {
+  const i = prFlagIndex(rest, flag);
+  if (i === -1) return undefined;
+  const v = rest[i + 1];
+  if (v === undefined) err(`${flag} needs a value, got nothing`);
+  // Any dash-leading token is a flag, not a value. A VALUE that legitimately
+  // starts with a dash (--body "-") is read through { present: true }, where this
+  // branch is bypassed by the caller reading the raw operand — see --body "-".
+  if (v.startsWith("-")) err(`${flag} needs a value, got ${v}`);
+  if (present && v === "") err(`${flag} needs a value, got an empty string`);
+  return v;
+}
+
+/**
+ * Like prFlag but the operand may be ANY token, including "-". Refuses only a
+ * dangling flag (nothing after it, or the argv ends). For --body/--body-file,
+ * where "-" is meaningful input rather than a flag.
+ */
+function rawPrFlag(rest, flag) {
+  const i = prFlagIndex(rest, flag);
+  if (i === -1) return undefined;
+  const v = rest[i + 1];
+  if (v === undefined) err(`${flag} needs a value, got nothing`);
+  if (isKnownFlag(v)) err(`${flag} needs a value, got the flag ${v}`);
+  return v;
+}
+
+/** argv with every occurrence of `flag` AND its operand removed. */
+function dropPrFlag(rest, flag) {
+  const out = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === flag) { i++; continue; }
+    out.push(rest[i]);
+  }
+  return out;
+}
+
 async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
-  const repoPath = repoPathArg(rest);
-  const { owner, repo } = parseRepoPath("/repos/" + repoPath);
+  // repo + instance resolved as a PAIR, before the token is requested. This is
+  // the same helper `runs`/`joblogs` use, and cmdPr was not calling it (item
+  // 284, defect 4): it called the plain repoPathArg, which never looks at the
+  // host component of --repo and so let the instance be decided by cwd alone.
+  // Measured, `--repo 127.0.0.1:PORT/o/r` typed with no --url:
+  //
+  //   cwd origin 127.0.0.1:PORT/inst/o/r.git -> the request went to that host
+  //                                             (the caller's host decided nothing)
+  //   cwd origin github.com/…                -> the request went to GITHUB.COM,
+  //                                             and nothing said so
+  //
+  // Both rows answered alike, which is the fault: run ids, PR numbers and branch
+  // names are per-instance, so an operation aimed at one instance and carried out
+  // on another is indistinguishable from success. Resolving before
+  // actionsClient() also matters — that is what asks creds for a token, and on
+  // the pre-fix order cwd had already picked its host (and complained about its
+  // own missing token) before the caller's --repo had been read at all.
+  const { owner, repo } = resolveRepoForRequest(rest, flagUrl, prOperand(rest));
   const client = await actionsClient(flagUrl, flagToken, credsApi, opts);
 
-  // -m/--style for merge
-  let style = "squash";
-  const mi = rest.indexOf("-m");
-  const mi2 = rest.indexOf("--style");
-  if (mi !== -1) style = rest[mi + 1];
-  if (mi2 !== -1) style = rest[mi2 + 1];
-  // number is the first bare integer token
-  const numberArg = rest.find((t) => /^\d+$/.test(t));
+  // -m/--style for merge. Flag-aware (see prFlag): `rest.indexOf("-m")` followed
+  // by `rest[mi + 1]` takes the NEXT FLAG as the value, and with --repo now
+  // reaching cmdPr in the position its own help advertises, that stopped being
+  // theoretical:
+  //
+  //   f fj pr merge 12 -m            -> style = undefined   (was: silently "squash"-ish garbage)
+  //   f fj pr merge 12 --style --repo o/r -> style = "--repo", sent to the server
+  //
+  // The same rule parseFlags owns: a flag's operand is never another flag.
+  const style = prFlag(rest, "-m") ?? prFlag(rest, "--style") ?? "squash";
+  // number is the first bare integer token. The flag NAMES all take operands, so
+  // none of their values can be mistaken for a PR number; `-b` is excluded by
+  // name below because it is only consumed by the review branch, which does not
+  // read `number` from here… except that it does (`pr review 7 -b approve`), so
+  // the review branch strips its own -b pair before reading positionals.
+  const operandTokens = rest.filter((t) => !PR_VALUE_FLAGS.includes(t));
+  const numberArg = operandTokens.find((t) => /^\d+$/.test(t));
   const number = numberArg ? Number(numberArg) : null;
 
   // Every read below is one response object away from `finish`, and that is the
@@ -1052,9 +1150,13 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     // argv, so `-b comment` posted event=COMMENT and `-b request-changes` filed
     // a reject on a PR the caller was approving — the caller's own review text
     // became the ballot.
-    const bi = rest.indexOf("-b");
-    const body = bi !== -1 ? rest[bi + 1] : undefined;
-    const words = bi === -1 ? rest : rest.filter((_, i) => i !== bi && i !== bi + 1);
+    // -b keeps prFlag's dash rule: a review body that began with a dash would be
+    // indistinguishable from the next flag, and the ballot is too important to
+    // guess at. `pr review 7 -b -` for an empty body is not a documented form.
+    const body = prFlag(rest, "-b");
+    // Drop the -b PAIR (flag and operand) before hunting for the event token: the
+    // operand is a value, not a candidate ballot.
+    const words = dropPrFlag(rest, "-b");
     const operands = new Set(Object.values(parseFlags(words).values));
 
     let event = null;
@@ -1098,17 +1200,15 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
     // head: --head, else the current branch. A detached HEAD has no branch to
     // open a PR from, so say that rather than POSTing an empty head and getting
     // an opaque 400 back.
-    const headIdx = rest.indexOf("--head");
-    const head = headIdx !== -1 ? rest[headIdx + 1] : gitAt("rev-parse --abbrev-ref HEAD");
+    const head = prFlag(rest, "--head") ?? gitAt("rev-parse --abbrev-ref HEAD");
     if (!head || head === "HEAD") {
       return err("pr create needs a head branch: not on a branch (detached HEAD). Pass --head <branch>.");
     }
     // base: --base, else the remote's HEAD symbolic ref, else "main". Resolved
     // once and reused for the same-branch guard below, so the guard and the POST
     // can never disagree about what the base is.
-    const baseIdx = rest.indexOf("--base");
-    const base = baseIdx !== -1 ? rest[baseIdx + 1]
-      : (gitAt("symbolic-ref --short refs/remotes/origin/HEAD").replace(/^origin\//, "") || "main");
+    const base = prFlag(rest, "--base")
+      ?? (gitAt("symbolic-ref --short refs/remotes/origin/HEAD").replace(/^origin\//, "") || "main");
 
     // Opening a PR from the base into itself is always wrong and Forgejo answers
     // it with an unhelpful 4xx, so catch it locally.
@@ -1118,26 +1218,23 @@ async function cmdPr(sub, rest, flagUrl, flagToken, credsApi, opts) {
 
     // title: --title, else the head branch's last commit subject. Commit subjects
     // make decent PR titles and it means `git push && f fj pr create` works bare.
-    const titleIdx = rest.indexOf("--title");
-    const title = titleIdx !== -1 ? rest[titleIdx + 1] : gitAt(`log -1 --format=%s ${head}`);
+    const title = prFlag(rest, "--title") ?? gitAt(`log -1 --format=%s ${head}`);
     if (!title) return err("pr create needs a title: --title <text>, or a commit on the head branch to infer one from.");
 
     // body: --body <text>, --body-file <path>, or "-" to read stdin. Deliberately
     // NOT a bare positional: `pr create "some title"` would be ambiguous against
     // the [number] argument the other pr subcommands take.
     let body = null;
-    const bfIdx = rest.indexOf("--body-file");
-    const bIdx = rest.indexOf("--body");
-    if (bfIdx !== -1) {
-      const file = rest[bfIdx + 1];
-      if (!file) return err("--body-file needs a path");
+    const file = rawPrFlag(rest, "--body-file");
+    // --body is the one flag whose operand may legitimately start with a dash
+    // ("-" means stdin), so it is read raw rather than through prFlag's dash rule.
+    const inline = rawPrFlag(rest, "--body");
+    if (file !== undefined) {
       try { body = fs.readFileSync(file, "utf8"); }
       catch (e) { return err(`cannot read --body-file ${file}: ${e.message}`); }
-    } else if (bIdx !== -1) {
-      const v = rest[bIdx + 1];
-      if (v === "-") body = fs.readFileSync(0, "utf8");
-      else if (v && !v.startsWith("--")) body = v;
-      else return err("--body needs text, or - to read stdin");
+    } else if (inline !== undefined) {
+      if (inline === "-") body = fs.readFileSync(0, "utf8");
+      else body = inline;
     }
 
     // A PR already open for this branch is the common accident: pushing, opening
@@ -1536,11 +1633,13 @@ function repoPathArg(rest) {
  * half-applied: it used to be four copy-pasted lines in two functions, and the
  * copies had already drifted.
  */
-function resolveRepoForRequest(rest, flagUrl) {
+function resolveRepoForRequest(rest, flagUrl, operand) {
   const sel = repoSelectionArg(rest);
   // The run id is not used to decide anything; it makes the guard's two remedy
-  // lines commands you can run instead of patterns you have to complete.
-  assertRepoMatchesInstance(sel, flagUrl, rest.find((x) => /^\d+$/.test(x)));
+  // lines commands you can run instead of patterns you have to complete. `operand`
+  // lets a caller supply the thing it is naming (a PR number for `pr create`) when
+  // its own argv has no bare integer in it.
+  assertRepoMatchesInstance(sel, flagUrl, operand ?? rest.find((x) => /^\d+$/.test(x)), rest);
   const { owner, repo } = parseRepoPath("/repos/" + sel.path);
   return { owner, repo, sel };
 }
@@ -1608,7 +1707,10 @@ function resolveInstance(flagUrl) {
  */
 // runId decides nothing here: it is echoed into the two remedy lines so they
 // come out as commands to run rather than patterns to fill in.
-function assertRepoMatchesInstance(sel, flagUrl, runId) {
+// Does this --repo value look like the runs/joblogs shape the guard was written
+// for? <host>/<owner>/<repo> is that shape; a bare host is not a repo at all.
+const RUN_ID_SHAPE = /^[^/]+\/[^/]+\/.+/;
+function assertRepoMatchesInstance(sel, flagUrl, runId, rest = []) {
   const asked = String(sel.path);
   const slash = asked.indexOf("/");
   const first = asked.slice(0, slash);
@@ -1629,14 +1731,57 @@ function assertRepoMatchesInstance(sel, flagUrl, runId) {
   // would reproduce the silent-strip fault from the other direction. It is named
   // in the message with its value, and the clone's own host is named alongside,
   // so the caller can tell which of the two to change.
+  // THE OTHER `--url` IS HERE TOO. `--url` at the front of the line is consumed by
+  // register() and re-inserted into the subcommand's argv, so by the time this
+  // guard runs the instance is already EXPLICITLY chosen and the host component of
+  // `--repo` is redundant detail: `f fj pr create --url A --repo A/o/r` means "go
+  // to A, use o/r" and must be carried out, not refused. The `flagUrl` parameter is
+  // null in that shape (register() consumed the flag), so the pair is read back out
+  // of the same argv the subcommand reads — one argv, one reader, no second
+  // precedence rule to drift.
+  // No `--url` read-back here, and none is needed: register() consumes a global
+  // `--url` wherever it is typed and passes the RESULT down as `flagUrl`, so the
+  // parameter already covers `f fj --url A pr create` and `f fj pr create --url A`
+  // alike. An earlier draft of this fix also re-read the pair out of the
+  // subcommand argv; measured with a mutant, that extra read changed nothing at
+  // all — the same request went to the same host either way — so it was a guard
+  // that could not fire, and it is gone. What the guard decides is in `target`.
+  const effectiveUrl = flagUrl;
+
+  // WHAT THE GUARD ACTUALLY REFUSES: a host that DISAGREES with the instance this
+  // command resolves. It used to refuse on "a host was typed and --url was not",
+  // which conflated two different command lines:
+  //
+  //   cwd origin 127.0.0.1:9/o/r.git, `--repo 127.0.0.1:9/o/r`
+  //     -> AGREEMENT. The caller named the instance it is already standing in, so
+  //        the instruction is unambiguous and must be carried out. Refusing this
+  //        (the old behaviour, reached via the `pr` path in item 284) answers a
+  //        correct command with an error.
+  //   cwd origin github.com/…, `--repo forgejo.example/o/r`
+  //     -> DISAGREEMENT. Two instances named, nothing on the line decides: refuse.
+  //
+  // This is the "two conditions, two answers" half of host selection, and without
+  // it `--repo` still decides nothing — every command line that names a host gets
+  // the same answer regardless of whether that host is the right one.
+  const target = effectiveUrl || process.env.FORGEJO_URL || resolveBaseUrl(null);
+  if (effectiveUrl) return; // --url chose the instance on this command line; honour it
+
   const envUrl = process.env.FORGEJO_URL;
-  const target = resolveBaseUrl(null); // FORGEJO_URL, else the git origin, else null
   const cloneUrl = (() => {
     delete process.env.FORGEJO_URL;
     try { return resolveBaseUrl(null); } finally {
       if (envUrl !== undefined) process.env.FORGEJO_URL = envUrl;
     }
   })();
+  if (target && hostFromUrl(target) === hostFromUrl(first)) return;
+  // ^ AGREEMENT — see the block above: the caller named the instance this command
+  // already resolves, so there is nothing to disambiguate and nothing to strip.
+  // The host component then reaches parseRepoPath as an owner segment, exactly as
+  // the --url shape has always let it (test/repo-resolution.test.mjs pins that
+  // `--url A --repo B/o/r` is routed as typed, host included, and is NOT stripped).
+  // The host in the path is visible in the URL that goes out, so a caller who
+  // names an instance can see it named in the request.
+
   if (!target) {
     // Nothing to talk to, and an instance was named. The generic "not in a git
     // clone" wording below would never mention the instance the caller asked for.
@@ -1671,8 +1816,13 @@ function assertRepoMatchesInstance(sel, flagUrl, runId) {
   const want = /^https?:\/\//.test(asked) ? asked : "https://" + first;
   const here = /:\/\//.test(target) ? target.replace(/\/$/, "") : "https://" + host;
   const ask = (url, repo) =>
-    runId
-      ? `f fj --url ${url} runs ${runId} --joblogs --repo ${repo}`
+    // Echo the caller's OWN command shape back at it. `runs <id> --joblogs` was
+    // hardcoded here when only runs/joblogs called the guard; with cmdPr calling
+    // it too, the alternative remedy line has to be runnable or it is decoration.
+    runId && /^\d+$/.test(String(runId))
+      ? (RUN_ID_SHAPE.test(asked)
+        ? `f fj --url ${url} runs ${runId} --joblogs --repo ${repo}`
+        : `f fj --url ${url} pr ${runId} --repo ${repo}`)
       : `f fj --url ${url} ... --repo ${repo}`;
   err(
     "--repo " + asked + " names instance " + JSON.stringify(first) + NL +
@@ -1684,6 +1834,18 @@ function assertRepoMatchesInstance(sel, flagUrl, runId) {
     "  want " + host + ":  " + ask(here, repoPart),
   );
 }
+/**
+ * The operand a `pr` command is naming, for the remedy lines of
+ * assertRepoMatchesInstance: "pr 1730" when the caller wrote a number, plain
+ * "pr" otherwise. Decided from the same tokens the subcommand reads.
+ */
+function prOperand(rest) {
+  const [sub, ...tail] = rest;
+  if (!sub || String(sub).startsWith("--")) return "pr";
+  const n = tail.find((x) => /^\d+$/.test(x));
+  return n ? `pr ${sub} ${n}` : `pr ${sub}`;
+}
+
 function runLine(r) {
   const sha = String(r.commit_sha || "").slice(0, 8);
   const ref = r.prettyref || r.head_branch || "";
@@ -2045,9 +2207,25 @@ export function register(_ctx) {
       // an explicit global still outranks a stray positional repo token.
       rest = rest.concat(rest2);
       // Hand it back to the subcommand in the slot the subcommand already reads.
-      // Unshifted rather than pushed: repoPathArg takes the FIRST --repo, so an
-      // explicit global flag outranks a stray positional repo token downstream.
-      if (flagRepo !== null) rest.unshift("--repo", flagRepo);
+      // Appended, NOT unshifted. Unshifting put the flag and its value into the
+      // subcommand's OWN argument slots, and every `pr` branch reads slot 0 as its
+      // verb — so the documented global position silently destroyed the command:
+      //
+      //   f fj pr --repo o/r open    -> f: usage: f fj pr <check|create|merge|…>  (exit 1)
+      //   f fj pr --repo o/r check   -> f: usage: f fj pr <…>                     (exit 1)
+      //   f fj pr --repo o/r create  -> f: usage: f fj pr <…>                     (exit 1)
+      //
+      // …for every pr subcommand, from the flag position `f fj help` itself
+      // advertises ("--repo <owner>/<repo>  (runs/joblogs/pr)"). The command word
+      // was not lost — it was displaced, and the fallback help block read like
+      // "you typed it wrong". Measured while fixing defect 4 (item 284).
+      //
+      // Appending keeps the precedence the unshift was there for: the subcommand
+      // reads --repo through repoSelectionArg -> parseFlags, which takes the FIRST
+      // occurrence, and a global flag reaching here is already ranked ahead of any
+      // stray positional repo token in `rest` because the positional path is only
+      // consulted when no --repo value exists at all.
+      if (flagRepo !== null) rest.push("--repo", flagRepo);
       const opts = { waitMs: waitSec * 1000 };
       // The single interface into the credential store. Everything below goes
       // through it; fj holds no lockfile reader, no socket client and no copy of

@@ -16,7 +16,7 @@
 //   f gh ls [query]             list/search endpoint names (subset)
 //   f gh repo [ls]              list repos (default: current repo)
 //   f gh issue [ls|new|<n>]    list / create / show issues
-//   f gh pr [ls|<n>]           list / show PRs
+//   f gh pr [ls|create|<n>]    list / create / show PRs
 //   f gh release [ls|new]      list / create releases
 //   f gh search <query>        code/repo search
 //   f gh <METHOD> <path> [json] raw call, e.g. GET /repos/octocat/hello-world
@@ -308,6 +308,51 @@ function repoFromCwd() {
 }
 
 // ---- arg helpers ----
+// The flags this uck owns. They are listed because a create verb walks argv
+// looking for key=value params, and without knowing which tokens are flags a
+// flag of mine is indistinguishable from a malformed param. That conflation was
+// a real defect (item 284): `f gh issue new --repo o/r title=x` answered
+//
+//     f gh: expected key=value, got: --repo
+//
+// which blames the caller's syntax for the uck's own flag and sends the reader
+// hunting through their key=value pairs for a token that was never one.
+const UCK_FLAGS = new Set(["--repo", "--url", "--token", "--state", "--type", "--head", "--base", "--title", "--body", "--body-file"]);
+
+/**
+ * The value of `flag` wherever it sits in argv — position never changes meaning.
+ *
+ * A missing or dangling operand is REFUSED, not inferred. `f gh pr create --base`
+ * at the end of a line used to yield `undefined`, which either became a POST with
+ * base omitted or (pre-item-284) fell through to the list branch and printed an
+ * empty PR list at exit 0. A caller who typed half a command line must be told,
+ * because "no result" is not the same fact as "you did not finish the sentence".
+ */
+function flagValue(rest, flag, { required = false } = {}) {
+  const i = rest.indexOf(flag);
+  if (i === -1) {
+    if (required) err(`${flag} is required`);
+    return null;
+  }
+  const v = rest[i + 1];
+  if (v === undefined) err(`${flag} needs a value, got nothing`);
+  if (UCK_FLAGS.has(v)) err(`${flag} needs a value, got the flag ${v}`);
+  return v;
+}
+
+/** Tokens with my flags (and their operands) removed — the operands of the
+ *  remaining flags have already been read by flagValue, and must never be
+ *  mistaken for a positional or a param. */
+function withoutFlags(rest, flags) {
+  const drop = new Set(flags);
+  const keep = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (drop.has(rest[i])) { i++; continue; } // the operand belongs to the flag
+    keep.push(rest[i]);
+  }
+  return keep;
+}
+
 function parseParams(tokens) {
   if (tokens.length === 1 && tokens[0].trim().startsWith("{")) {
     try { return JSON.parse(tokens[0]); } catch { err("not valid JSON: " + tokens[0].slice(0, 80)); }
@@ -315,7 +360,26 @@ function parseParams(tokens) {
   const p = {};
   for (const t of tokens) {
     const eq = t.indexOf("=");
-    if (eq <= 0) err("expected key=value, got: " + t);
+    if (eq <= 0) {
+      // NO flag branch here, deliberately. Every flag in UCK_FLAGS is removed
+      // with its operand by withoutFlags() before any command calls this, so a
+      // `startsWith("-")` test was unreachable code that only LOOKED like the
+      // guard. The protection is the filter; the mutant that matters is
+      // withoutFlags keeping a flag's operand, and S3 pins that one.
+      //
+      // Unknown flags are still dropped upstream, but they are NOT silent: a token
+      // that begins with a dash and is not a known flag is a typo, and dropping it
+      // means doing something else than asked. So name it here, once, for every
+      // command that reaches this point with a stray dash token left.
+      if (t.startsWith("-")) {
+        err(
+          `unknown flag ${t}\n` +
+          `  f gh knows: ${[...UCK_FLAGS].join(" ")}\n` +
+          `  (a flag is never a key=value parameter, and f gh will not guess which of them you meant)`,
+        );
+      }
+      err("expected key=value, got: " + t);
+    }
     const k = t.slice(0, eq); let v = t.slice(eq + 1);
     if (v !== "" && /^[[{\d-]|^(true|false|null)$/.test(v)) { try { v = JSON.parse(v); } catch {} }
     p[k] = v;
@@ -324,7 +388,33 @@ function parseParams(tokens) {
 }
 function repoArg(rest) {
   const i = rest.indexOf("--repo");
-  if (i !== -1) return rest[i + 1];
+  if (i !== -1) {
+    const v = rest[i + 1];
+    // repoArg used to hand back `undefined` for a dangling `--repo`, and callers
+    // then branched as if no repo had been asked for — the difference between
+    // "use git origin" and "you typed --repo with nothing after it".
+    if (v === undefined || v.startsWith("-")) err(`--repo needs <owner>/<repo>, got ${v === undefined ? "nothing" : v}`);
+    if (!v.includes("/")) err(`--repo needs <owner>/<repo>, got "${v}"`);
+    // A host component is REFUSED here rather than stripped. gh talks to exactly
+    // one API base (--url > GITHUB_URL > config > api.github.com) and has no way
+    // to route by host, and repoArg's callers take the first two path components:
+    // `--repo gitlab.example/o/r` used to send GET /repos/gitlab.example/o/… at
+    // exit 0 — the host landing in the OWNER slot and the repo name vanishing.
+    // That is the cross-host ambiguity the fj uck refuses outright (its
+    // assertRepoMatchesInstance); gh has the same fault and no excuse to answer it
+    // with a silently different repo. Name the base instead, which is the only
+    // thing in gh that selects a host.
+    const [owner, name, ...extra] = v.split("/");
+    if (extra.length) {
+      err(
+        `--repo needs <owner>/<repo>, got "${v}" (${extra.length} component${extra.length > 1 ? "s" : ""} too many)\n` +
+          `  f gh talks to ONE API base and cannot route by host, so "${owner}" would be the owner and the rest would be dropped.\n` +
+          `  want a different GitHub host: --url https://<host>/api/v3 --repo ${extra.length === 1 ? `${owner}/${name}` : "<owner>/<repo>"}\n` +
+          `  (GitHub Enterprise bases end in /api/v3; plain github.com is the default)`,
+      );
+    }
+    return v;
+  }
   return repoFromCwd();
 }
 
@@ -378,7 +468,13 @@ async function cmdWhoami(c) {
 
 async function cmdRepo(rest, c) {
   const repo = repoArg(rest);
-  const sub = rest.find((t) => !t.startsWith("-") && t !== repo && t !== "repo");
+  // Position-independent, flag-aware verb lookup. `find(t => !t.startsWith("-"))`
+  // was the old rule and it read a flag's VALUE as the verb: `f gh repo ls
+  // --repo o/r` was fine only because ls precedes --repo, while `f gh repo
+  // --repo o/r ls` took "o/r" as the subcommand and fell through to the show-one
+  // branch. A flag's operand is never a positional (the same rule fj's
+  // parseFlags owns over there).
+  const sub = withoutFlags(rest, ["--repo", "--state"]).find((t) => t !== repo);
   const ok = await client(c.token, c.base);
   if (sub === "ls" || !sub) {
     // no repo → list user's repos; with repo → show repo
@@ -402,11 +498,16 @@ async function cmdIssue(rest, c) {
   if (!repo) err("issue needs a repo (pass --repo owner/name or run in a clone)");
   const [owner, name] = repo.split("/");
   const ok = await client(c.token, c.base);
-  const sub = rest.find((t) => !t.startsWith("-") && t !== repo);
-  const stateIdx = rest.indexOf("--state");
-  const state = stateIdx !== -1 ? rest[stateIdx + 1] : "open";
+  const bare = withoutFlags(rest, ["--repo", "--state"]);
+  const sub = bare[0];
+  const state = flagValue(rest, "--state") || "open";
   if (sub === "new" || sub === "create") {
-    const params = parseParams(rest.filter((t, i) => t !== "new" && t !== "create" && t !== repo && t !== "--state" && t !== state));
+    // Params come from argv with the flags AND their operands removed. The old
+    // filter excluded `--state` by hand but not `--repo`, so any command line
+    // that named a repo with a flag reached parseParams with `--repo` still in
+    // it and died on "expected key=value, got: --repo".
+    const params = parseParams(withoutFlags(bare.slice(1), ["--repo", "--state"]));
+    if (!params.title) err("issue new needs title=<text>");
     const { data } = await ok.issues.create({ owner, repo: name, title: params.title, body: params.body, labels: params.labels });
     out({ number: data.number, url: data.html_url, state: data.state });
     return;
@@ -426,14 +527,63 @@ async function cmdPr(rest, c) {
   if (!repo) err("pr needs a repo (pass --repo owner/name or run in a clone)");
   const [owner, name] = repo.split("/");
   const ok = await client(c.token, c.base);
-  const sub = rest.find((t) => !t.startsWith("-") && t !== repo);
+  const bare = withoutFlags(rest, ["--repo", "--state", "--head", "--base", "--title", "--body", "--body-file"]);
+  const sub = bare[0];
   if (sub && /^\d+$/.test(sub)) {
     const { data } = await ok.pulls.get({ owner, repo: name, pull_number: Number(sub) });
     out({ number: data.number, title: data.title, state: data.state, merged: !!data.merged, head: data.head?.ref, base: data.base?.ref, author: data.user?.login, url: data.html_url });
     return;
   }
-  const stateIdx = rest.indexOf("--state");
-  const state = stateIdx !== -1 ? rest[stateIdx + 1] : "open";
+  // `create` was NEVER a verb of this command, and that was the worst bug in the
+  // uck (item 284). `create` is not a number, so it fell straight through to the
+  // list branch below and `f gh pr create --title t --head h --base b` listed
+  // open PRs. Measured on main d139aab, in a clone of this repo, with a valid
+  // token and a repo that has open PRs:
+  //
+  //   f gh pr create --title t --head h --base b
+  //     -> exit 0, stdout 0 bytes, stderr 0 bytes
+  //
+  // So a caller who created NOTHING and a repo with NO open PRs were
+  // indistinguishable: same exit code, same empty stdout. Empty stdout is
+  // reserved for "the API genuinely returned an empty collection", and a command
+  // that was never implemented is not that. Implemented rather than refused
+  // because every operand is already inferable (head = current branch, base =
+  // origin/HEAD, title = the head commit's subject), which is exactly what the
+  // fj uck does for the same verb.
+  if (sub === "create" || sub === "new") {
+    const gitAt = (a) => {
+      try { return execSync(`git ${a}`, { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim(); } catch { return ""; }
+    };
+    const head = flagValue(rest, "--head") || gitAt("rev-parse --abbrev-ref HEAD");
+    if (!head || head === "HEAD") {
+      err("pr create needs a head branch: not on a branch (detached HEAD). Pass --head <branch>.");
+    }
+    const base = flagValue(rest, "--base") || (gitAt("symbolic-ref --short refs/remotes/origin/HEAD").replace(/^origin\//, "") || "main");
+    // Opening a PR from a branch into itself is always wrong and GitHub answers
+    // it with a 422 that does not say so plainly.
+    if (head === base) err(`pr create: head and base are both '${base}'. Switch to a feature branch or pass --head <branch>.`);
+    const title = flagValue(rest, "--title") || gitAt(`log -1 --format=%s ${head}`);
+    if (!title) err("pr create needs a title: --title <text>, or a commit on the head branch to infer one from.");
+    let body = null;
+    const file = flagValue(rest, "--body-file");
+    if (file !== null) {
+      try { body = fs.readFileSync(file, "utf8"); } catch (e) { err(`cannot read --body-file ${file}: ${e.message}`); }
+    } else {
+      const inline = flagValue(rest, "--body");
+      if (inline !== null) body = inline === "-" ? fs.readFileSync(0, "utf8") : inline;
+    }
+    // Draft and the rest of the POST body's optional fields stay typed as
+    // key=value params, so nothing that worked before needs a new flag.
+    const params = parseParams(bare.slice(1));
+    const { data } = await ok.pulls.create({
+      owner, repo: name, head, base, title,
+      ...(body != null ? { body } : {}),
+      ...params,
+    });
+    out({ number: data.number, url: data.html_url, state: data.state, head: data.head?.ref, base: data.base?.ref });
+    return;
+  }
+  const state = flagValue(rest, "--state") || "open";
   const { data } = await ok.pulls.list({ owner, repo: name, state, per_page: 50 });
   outLines(data.map((p) => `#${p.number} ${p.state}  ${p.title}  ${p.head?.ref} -> ${p.base?.ref}  ${p.user?.login || ""}`.trimEnd()));
 }
@@ -443,9 +593,10 @@ async function cmdRelease(rest, c) {
   if (!repo) err("release needs a repo (pass --repo owner/name or run in a clone)");
   const [owner, name] = repo.split("/");
   const ok = await client(c.token, c.base);
-  const sub = rest.find((t) => !t.startsWith("-") && t !== repo);
+  const bare = withoutFlags(rest, ["--repo"]);
+  const sub = bare[0];
   if (sub === "new" || sub === "create") {
-    const params = parseParams(rest.filter((t, i) => t !== "new" && t !== "create" && t !== repo));
+    const params = parseParams(bare.slice(1));
     const res = await ok.request("POST /repos/{owner}/{repo}/releases", { owner, repo: name, ...params, draft: !!params.draft, prerelease: !!params.prerelease });
     const data = res.data;
     out({ tag: data.tag_name, name: data.name, draft: data.draft, url: data.html_url });
@@ -457,10 +608,11 @@ async function cmdRelease(rest, c) {
 }
 
 async function cmdSearch(rest, c) {
-  const q = rest.find((t) => !t.startsWith("-"));
+  // A flag's operand is not a positional: `f gh search --type code foo` took
+  // "code" as the query and searched for the literal word "code".
+  const q = withoutFlags(rest, ["--type"])[0];
   if (!q) err("search needs a query");
-  const kindIdx = rest.indexOf("--type");
-  const kind = kindIdx !== -1 ? rest[kindIdx + 1] : "repos";
+  const kind = flagValue(rest, "--type") || "repos";
   const ok = await client(c.token, c.base);
   const { data } = kind === "code"
     ? await ok.search.issuesAndPullRequests({ q, per_page: 20 })
@@ -473,16 +625,92 @@ async function cmdSearch(rest, c) {
 }
 
 async function cmdInfo(c) {
-  // `info` used to read the rate limit with a possibly-null token and print
-  // authed_as "(unauthenticated)". That is no longer reachable: client() now
-  // requires a token, so a box with no token gets the honest "no token" refusal
-  // instead of a half-answer. Deliberate — an unauthenticated rate-limit dump is
-  // not what this command is for, and pretending otherwise would hide the gap.
   const ok = await client(c.token, c.base);
+  // THE DISTINCTION THIS COMMAND EXISTS TO MAKE. `info` used to read:
+  //
+  //     try { …getAuthenticated…; user = data.login } catch { user = "(unauthenticated)" }
+  //
+  // — and measured against a stub answering GET /user 401, GET /rate_limit 200,
+  // that printed exit 0, 141 bytes of stdout and:
+  //
+  //     "authed_as": "(unauthenticated)"
+  //
+  // A token that IS configured and IS being REFUSED (an expired PAT, a revoked
+  // OAuth grant, a 5xx from the auth endpoint) is a different fact from "nothing
+  // is configured", and it is the fact this command is consulted FOR. The bare
+  // catch collapsed them and then answered the wrong one at exit 0.
+  //
+  // Octokit's RequestError carries `status` for both kinds, so "did the server
+  // answer?" is decided by `e.response`, not by guessing at message wording:
+  //   • a status with a response  → the credential was REJECTED: name the status,
+  //     exit non-zero, and never say "unauthenticated".
+  //   • a status with no response → transport failure (DNS/ECONNREFUSED/timeout):
+  //     name it, exit non-zero.
+  //   • 2xx but no login          → the client is genuinely anonymous. Only THIS
+  //     answer may say "not authenticated", and this is what an unauthenticated
+  //     Octokit does to GET /user on some bases.
+  // The "no token configured" case never reaches here at all: client() →
+  // needToken() refuses it first, with its own distinct sentence.
   let user = null;
-  try { const { data } = await ok.users.getAuthenticated(); user = data.login; } catch { user = "(unauthenticated)"; }
-  const { data: rl } = await ok.rateLimit.get();
-  out({ authed_as: user, base: c.base, rate_limit: `${rl.resources.core.used}/${rl.resources.core.limit}`, reset: new Date(rl.resources.core.reset * 1000).toISOString() });
+  try {
+    const { data } = await ok.users.getAuthenticated();
+    user = data && data.login ? data.login : null;
+  } catch (e) {
+    const status = Number(e && e.status);
+    if (e && e.response && Number.isFinite(status) && status > 0) {
+      const why = String((e.response.data && (e.response.data.message || e.response.data.error)) || e.message || "");
+      err(
+        `the token in use (${c.src || "configured"}) was REJECTED by ${c.base}: HTTP ${status}${why ? " — " + why : ""}\n` +
+          "  this is NOT \"no token configured\" — one is configured and the API refused it.\n" +
+          "  check it: f creds get gh-token | wc -c   (length only; never paste a token)\n" +
+          "  or override it once: f gh --token <tok> info",
+      );
+    }
+    err(
+      `could not reach ${c.base}/user to check authentication: ${httpReason(e)}\n` +
+        "  authentication state is UNKNOWN — nothing is claimed about a token being present or absent.",
+    );
+  }
+  // The rate limit is a SECOND, independent call, and it must not be able to
+  // destroy the auth answer: an unauthenticated GET /rate_limit is a documented
+  // 403, and pre-fix that was an uncaught throw with no auth answer printed.
+  // The rate limit is a MEASUREMENT. A refusal of it is not a value to print in
+  // parentheses — it is the command's second answer failing, and has to be
+  // reported like one: status on stderr, non-zero exit. A reader who sees a
+  // confident `authed_as` line and no rate limit cannot tell "the limit call was
+  // refused" from "there is no limit", and that is the collapse this uck exists to
+  // stop. A transport failure is reported the same way.
+  let rl = null;
+  try {
+    const { data } = await ok.rateLimit.get();
+    rl = data && data.resources && data.resources.core;
+  } catch (e) {
+    const status = Number(e && e.status);
+    const why = Number.isFinite(status) && status > 0
+      ? `HTTP ${status}`
+      : httpReason(e);
+    // Print what WAS learned before failing, so the refusal does not destroy the
+    // auth answer that is this command's reason to exist.
+    out({
+      authed_as: user || "(not authenticated: the API answered 2xx without identifying a user)",
+      base: c.base,
+      rate_limit: "(NOT MEASURED)",
+    });
+    err(`rate limit could not be read from ${c.base}/rate_limit: ${why}`);
+  }
+  out({
+    authed_as: user || "(not authenticated: the API answered 2xx without identifying a user)",
+    base: c.base,
+    rate_limit: `${rl.used}/${rl.limit}`,
+    reset: new Date(rl.reset * 1000).toISOString(),
+  });
+}
+
+/** Name a transport failure the way it looks to the caller, cause included. */
+function httpReason(e) {
+  const cause = e && e.cause;
+  const inner = cause && (cause.code || cause.message) ? ` (${cause.code || cause.message})` : "";
+  return `${String((e && e.message) || e || "unknown error")}${inner}`;
 }
 
 async function cmdRaw(method, pathStr, json, c) {
@@ -502,7 +730,10 @@ function usage() {
     "  ls [query]                 list/search endpoint names\n" +
     "  repo [ls]                  list repos / show current repo\n" +
     "  issue [ls|new|<n>]         list / create / show issues\n" +
-    "  pr [ls|<n>]                list / show PRs\n" +
+    "  pr [ls|create|<n>]          list / create / show PRs\n" +
+    "                               create: --head <b> --base <b> --title <t>\n" +
+    "                               (head/base/title default to git: current branch,\n" +
+    "                                origin/HEAD, the head commit subject)\n" +
     "  release [ls|new]           list / create releases\n" +
     "  search <query> [--type repos|code]\n" +
     "  <METHOD> <path> [json]     raw call, e.g. GET /repos/octocat/hello-world\n" +
@@ -541,8 +772,13 @@ export function register(_ctx) {
       // CI included — every command answered "creds are locked" and the loud
       // install message was unreachable, which is the silent-gap failure mode this
       // uck's tests exist to catch.
-      if (cmd === "whoami") return cmdWhoami({ token: c.token, base });
-      if (cmd === "info") return cmdInfo({ token: c.token, base });
+      // `src` is where the credential came from (--token / GITHUB_TOKEN / creds:<name>).
+      // It is threaded because `info` has to say WHICH configured credential the API
+      // rejected — "a token was refused" without the source sends the reader to the
+      // wrong place when the value came from a stale GITHUB_TOKEN in their shell.
+      const auth = { token: c.token, base, src: c.src };
+      if (cmd === "whoami") return cmdWhoami(auth);
+      if (cmd === "info") return cmdInfo(auth);
       if (cmd === "repo") return cmdRepo(rest, { token: c.token, base });
       if (cmd === "issue") return cmdIssue(rest, { token: c.token, base });
       if (cmd === "pr") return cmdPr(rest, { token: c.token, base });

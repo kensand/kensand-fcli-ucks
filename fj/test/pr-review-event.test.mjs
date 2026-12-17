@@ -271,10 +271,21 @@ test("the event is looked up among positionals, never among flag operands", () =
   assert.ok(start > -1, "pr review block not found — renamed?");
   const block = src.slice(start, src.indexOf("\n  }", start));
 
-  // The -b value is taken out of the tokens the event is searched in.
+  // The -b PAIR is taken out of the tokens the event is searched in.
+  //
+  // THE PATTERN, NOT THE LINE. This guard used to demand the exact expression
+  // `i !== bi && i !== bi + 1` — the index arithmetic of the first fix — which
+  // makes it a test of wording: replacing that arithmetic with a call to a helper
+  // that drops the pair just as correctly (dropPrFlag, which owns the same rule
+  // for every pr flag after item 284) failed this row while the behaviour it
+  // protects stayed intact. A source guard that reddens a correct refactor, in a
+  // file whose own comment admits the behaviour is unreachable through
+  // register(), is the worst pair this file could ship — so the guard now asks the
+  // question that matters: does the block drop the flag AND its operand before
+  // scanning for the event?
   assert.match(
     block,
-    /i !== bi && i !== bi \+ 1/,
+    /dropPrFlag\(rest, "-b"\)|i !== bi && i !== bi \+ 1/,
     "the review body is no longer excluded from the event scan: `-b comment` can vote COMMENT again",
   );
   // Operands of paired flags are excluded too (reachable once the host has flags

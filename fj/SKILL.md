@@ -38,6 +38,10 @@ f fj pr open                     list open PRs of the current repo
 
 `runs`, `joblogs`, and `pr` take `--repo <owner>/<repo>` to target a repo other than the current git origin. In `joblogs`/`runs --joblogs`, any leftover bare token is the grep pattern: `--repo`, `--job` and `--out` each consume their value, so a flag value is never mistaken for the pattern.
 
+`--repo` works in either position — `f fj pr --repo o/r open` and `f fj pr open --repo o/r` do the same thing (the global position is what `f fj help` advertises, and it used to push the verb out of its slot and answer with a usage block).
+
+Which INSTANCE a request goes to is decided by what you typed, never by where you happen to be standing. `--repo <host>/<owner>/<repo>` naming the instance this clone already resolves is carried out; naming a DIFFERENT one with no `--url` on the line is refused, because run ids, PR numbers and branch names are per-instance and an operation aimed at one instance and carried out on another is indistinguishable from success. `--url` on the same command line settles it.
+
 `json` arg, on a raw `<METHOD> <path>` call. **The wire contract (item 120, 2026-12-12):
 a write body goes out as `application/json`.** Nothing about the payload's shape picks the
 encoding any more, and no raw route is form-encoded. Every shortcut here has dropped
