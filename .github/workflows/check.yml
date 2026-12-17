@@ -156,7 +156,19 @@ jobs:
           # takes ~95 s on a clean tree, so the silence below is the suite running and
           # carries no information. It is labelled here rather than left to be
           # re-diagnosed as an incident the next time someone reads a log.
-          echo "note: nothing prints until the root runner exits; ~95 s of silence is this suite's NORMAL duration (measured node 22/24/26), not a hang"
+          # The number in this line is split in two, and the split matters more than the
+          # total. Summing per-suite wall times gives ~23 s (node 22: mqtt 9.1, web-access
+          # 3.3, ha 2.5, fj 2.3, slop 1.6, vaultwarden 1.5, gh 1.3, orca 1.0, ssh 0.7), but
+          # `node test/run-all.mjs` on the same tree takes ~76 s. The ~52 s gap is the root
+          # runner's OWN work — discovery and its per-suite spawnSync — and it is invisible
+          # in this step, because redirecting to a byte-faithful artifact means nothing from
+          # the runner's own stdout can appear before the run ends. That invisibility is the
+          # real content of the ~95 s gap that got mistaken for a 110 s incident: it was not
+          # a hang and it was not the suites, it was the half of the run that cannot report
+          # progress in this shape. Stated as halves so the next reader does not have to
+          # re-derive it, and so a genuinely stuck suite (no output for many minutes, then a
+          # SIGTERM row naming it in the artifact) still looks different from this.
+          echo "note: nothing prints until the root runner exits. Expect ~76 s here on a clean tree: ~23 s of suite wall time + ~52 s of root-runner overhead that this redirect cannot show. Silence is normal; a hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
           node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
           cat /tmp/tests.txt
