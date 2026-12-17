@@ -108,7 +108,32 @@ jobs:
       # pass/fail/skipped-with-reason summary — "which suites actually ran?" (issue #17).
       # Both commands run the same guards; only this one prints the table.
       - name: test suites (per-uck, with a loud missing-dep report)
-        run: node test/run-all.mjs
+        run: |
+          # Tee, do not swallow: the table must be in the log (that is what makes
+          # this step readable) and on disk (that is what makes the NEXT step able
+          # to grade this one). The exit code goes to a file too, because a pipe
+          # would replace it with tee's, and `$?` would then be a lie.
+          # HOME is pinned to a directory of our own, and this is a correctness
+          # choice rather than hygiene. The suites assert what a REFUSAL looks
+          # like, and a refusal is chosen by which preconditions are absent. With
+          # the runner's inherited HOME, a uck that consults ~/.f or a creds
+          # daemon resolves credentials that no CI box has, so a row whose argv is
+          # malformed gets "no token" instead of the named flag — which is what
+          # happened on 3ced4f2, where one row was green here (token store present)
+          # and red on the runner (absent). Pin the environment and the two boxes
+          # agree by construction: nothing in ~/.f exists on either of them, so no
+          # row can pass by borrowing state the caller never supplied. It also
+          # means a credential-dependent suite fails the same way in CI as it does
+          # on a fresh clone, which is the answer we want from a machine nobody
+          # logs into.
+          export HOME=/tmp/f-ci-home
+          mkdir -p "$HOME"
+          node test/run-all.mjs > /tmp/tests.txt 2>&1
+          rc=$?
+          cat /tmp/tests.txt
+          echo "$rc" > /tmp/tests.rc
+          echo "---- root runner exit status: $rc"
+          exit "$rc"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require
       # it to have reported at least one suite that ACTUALLY RAN, by name.
@@ -121,17 +146,29 @@ jobs:
       # thing it was written for, which is the same class of failure as exit 0 over an
       # uninstalled dependency. It must therefore run unconditionally, and it must be able
       # to say "I did not run" out loud: see the explicit `status: skipped` below.
+      #
+      # IT GRADES STEP 7'S OUTPUT, IT DOES NOT RUN THE SUITES. It used to call
+      # `node test/run-all.mjs --quiet` itself, which meant the vacuity gate was scored on
+      # a SECOND execution of the whole suite rather than on the run that step 7 reported.
+      # That is not merely slow: the two runs are different experiments, so the gate can
+      # disagree with the thing it certifies, and on the run this file exists to explain
+      # (3ced4f2, run 49950155299) step 7's process died mid-suite and step 8 — re-running
+      # in a state step 7 had already disturbed — failed too, so the job reported two
+      # failures and named neither. It also meant a green step 8 could certify a red step 7
+      # (two runs, two verdicts, only the second one graded here). One execution, one
+      # verdict, graded twice by design.
       - name: the test step proved something
         if: always()
         run: |
-          node test/run-all.mjs --quiet > /tmp/tests.txt 2>&1
-          rc=$?
-          cat /tmp/tests.txt
-          echo "---- root runner exit status: $rc"
+          # Not `2>/dev/null`, and not a re-run: this step reads the artifact step 7 left.
+          test -s /tmp/tests.txt || { echo "step 'test suites' produced no output at all (/tmp/tests.txt missing or empty) — it cannot have proved anything"; exit 1; }
+          test -f /tmp/tests.rc || { echo "step 'test suites' recorded no exit status — it never finished, so nothing was proved"; exit 1; }
+          rc=$(cat /tmp/tests.rc)
+          echo "---- root runner exit status (from step 'test suites'): $rc"
           # The status is captured, not swallowed. `|| true` here would erase the
           # difference between "the runner refused to start" and "the runner ran suites",
           # and this step's whole job is to tell those apart.
-          test "$rc" -eq 0 || { echo "the root runner exited $rc: a suite is RED, fix it (see step 'test suites')"; exit 1; }
+          test "$rc" -eq 0 || { echo "the root runner exited $rc: a suite is RED, fix it (the table above IS step 'test suites' output, so the failing row is named in it)"; exit 1; }
           # "suites that ACTUALLY RAN: N" is the line the whole change exists to print.
           ran=$(sed -n 's/.*suites that ACTUALLY RAN: \([0-9]\+\).*/\1/p' /tmp/tests.txt)
           test -n "$ran" || { echo "the root runner printed no 'suites that ACTUALLY RAN' line"; exit 1; }

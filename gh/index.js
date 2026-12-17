@@ -523,6 +523,15 @@ async function cmdIssue(rest, c) {
 }
 
 async function cmdPr(rest, c) {
+  // ORDERING, and it is load-bearing: `client()` is the choke point that both loads
+  // @octokit/rest and calls needToken(), so anything placed below it can only be
+  // reached by a box that already has a credential. `repoArg`/`repoFromCwd` and the
+  // create branch's own refusals all answer from argv and git alone, so the checks
+  // that read them stay above the client. Do not "tidy" the client upward: on a box
+  // with no credential store the only symptom is that a different message appears,
+  // and on a box with one nothing looks wrong at all. That asymmetry is precisely
+  // how 3ced4f2 passed here and failed on CI — see S5 in
+  // test/refusal-not-empty.test.mjs, which is the row that catches it.
   const repo = repoArg(rest);
   if (!repo) err("pr needs a repo (pass --repo owner/name or run in a clone)");
   const [owner, name] = repo.split("/");

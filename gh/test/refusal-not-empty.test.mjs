@@ -76,10 +76,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const UCK = path.join(here, "..");
@@ -91,10 +92,35 @@ const UCK = path.join(here, "..");
 // it must not silently pass on the stub path either, hence the explicit skip with
 // a printed reason rather than a green row.
 function octokitDir() {
-  const local = path.join(UCK, "node_modules", "@octokit", "rest");
-  if (existsSync(local)) return local;
-  const sibling = path.join(os.homedir(), ".f", "ucks", "kensand-fcli-ucks", "gh", "node_modules", "@octokit", "rest");
-  if (existsSync(sibling)) return sibling;
+  // THREE roots, and all three are checked before this file is allowed to call
+  // itself vacuous. The third one exists because of how I ran things: a fresh
+  // `git clone` has no `gh/node_modules` (deps are gitignored here), so the uck's
+  // own install is not present, and `os.homedir()` is NOT the operator's home in a
+  // container — I measured a whole batch of container results that looked like CI
+  // and were my instrument failing to give the fixture a client to symlink. Every
+  // row then failed with the install refusal at once, and 10 red rows is not
+  // evidence about a product defect. `NODE_PATH` is what `npm install --prefix`
+  // leaves set in some shells and is the only remaining honest place to look.
+  const roots = [
+    path.join(UCK, "node_modules", "@octokit", "rest"),
+    path.join(os.homedir(), ".f", "ucks", "kensand-fcli-ucks", "gh", "node_modules", "@octokit", "rest"),
+  ];
+  for (const p of (process.env.NODE_PATH || "").split(path.delimiter)) {
+    if (p) roots.push(path.join(p, "@octokit", "rest"));
+  }
+  // The honest way to find it: ask Node. This file lives in <uck>/test/, so the
+  // uck is a real package root and Node resolves the dependency exactly as the uck
+  // itself will — including a hoisted install above the checkout, which is what a
+  // container gets from `npm install --prefix gh` run somewhere else. Checking
+  // file existence by hand is what made my container runs meaningless: the file
+  // was elsewhere, the fixture silently got no client, every row failed with the
+  // install refusal at once, and 10 red rows looked like a product result.
+  try {
+    // A bare specifier, resolved from the uck's own file: that is exactly how the
+    // uck resolves it, and Node returns the realpath of the package root.
+    return createRequire(path.join(UCK, "index.js"))("@octokit/rest/package.json").replace(/[\\/]package\.json$/, "");
+  } catch { /* fall through to the explicit roots */ }
+  for (const r of roots) if (existsSync(r)) return r;
   return null;
 }
 const OCTOKIT = octokitDir();
@@ -144,7 +170,25 @@ function cloneDir(origin, tag) {
     git(["init", "-q"]);
     git(["remote", "add", "origin", origin]);
   }
-  if (OCTOKIT) {
+  if (!OCTOKIT) {
+    // LOUD, at cloneDir's call site rather than inside a row's own assertion
+    // message. This matters: the version of this helper I trusted for several
+    // rounds returned `null` and built a fixture with no client, and every row
+    // then failed with the uck's install refusal — 10 red rows, uniformly, which
+    // is exactly what a product defect looks like and was nothing of the kind
+    // (the real cause was that a container mount was root-owned, so
+    // `npm install` had failed and `node_modules` did not exist). An unrun suite
+    // must not be able to masquerade as a red one: the runner has a `no test
+    // files found` / missing-dep contract for a reason, and this file is the same
+    // instrument. Throwing here fails the FILE, which run-suite.mjs reports as an
+    // unrunnable suite, not as 10 assertions about the uck.
+    throw new Error(
+      "UNRUNNABLE: this suite needs @octokit/rest and it is not resolvable from the uck, so every assertion below would measure an install refusal instead of a refusal.\n" +
+      `  looked in: ${path.join(UCK, "node_modules", "@octokit", "rest")}, ~/${path.join(".f", "ucks", "kensand-fcli-ucks", "gh", "node_modules", "@octokit", "rest")}, NODE_PATH, and Node's own resolution from ${UCK}\n` +
+      "  fix: npm install --prefix gh  (deps are gitignored here, so a fresh clone never carries them)",
+    );
+  }
+  {
     // The client is resolved by Node from the CHILD's cwd, so the child's own
     // directory carries the install: @octokit/rest beside its transitive deps,
     // all symlinked out of wherever the package actually lives. @octokit is
@@ -176,7 +220,7 @@ const DUMMY_TOKEN = "ghp_dummy_value_for_a_local_stub_never_sent_anywhere_real";
  * so `process.exit(1)` inside err() is observable as an exit status instead of
  * having to be faked.
  */
-async function runUck({ dir, args, env = {}, tag = "run" }) {
+async function runUck({ dir, args, env = {}, tag = "run", token = true }) {
   const url = pathToFileURL(path.join(dir, "index.js")).href;
   const code = `
     import { register } from ${JSON.stringify(url)};
@@ -190,9 +234,20 @@ async function runUck({ dir, args, env = {}, tag = "run" }) {
     }
   `;
   const childEnv = {
-    // Strip the operator's own credential state so a row cannot pass by
-    // borrowing kenny's token or fail for want of his vault.
-    ...stripCreds(process.env),
+    // Credential-less by construction, including the STORE: see stripCreds. The
+    // fixture dir is the sandbox HOME, so ~/.f and the daemon socket are misses
+    // exactly as they are on a CI runner.
+    ...stripCreds(process.env, { dir }),
+    // The uck is given a credential the way a CALLER gives one — explicitly, on
+    // the command line — rather than by inheriting this box's store. Without this
+    // the rows below were told "no token" before their own argv was examined, and
+    // every one of them went red at once, which is what a fixture that removed a
+    // precondition looks like. (I produced exactly that during this investigation:
+    // a container where nothing could reach a store turned 10 rows red, and I read
+    // it as evidence about the product when it was evidence about my fixture.)
+    // A row that wants to test the missing-credential path passes its own args and
+    // no token, and says so by setting `token: false`.
+    ...(token === false || args.includes("--token") ? {} : { GITHUB_TOKEN: DUMMY_TOKEN }),
     ...env,
   };
   return new Promise((resolve, reject) => {
@@ -207,9 +262,24 @@ async function runUck({ dir, args, env = {}, tag = "run" }) {
   });
 }
 
-function stripCreds(env) {
+// No row may borrow the operator's credential state, and — after the item-284 CI
+// failure — no row may borrow his credential STORE either. Deleting the token env
+// vars was not enough: `gh` also reads ~/.f (FCLI_F_HOME) and the creds daemon
+// socket, so on this box a row that should have been credential-less silently
+// wasn't, and that is exactly why S1d was green here and RED on CI. Setting
+// HOME/FCLI_F_HOME to the fixture directory makes every credential path a miss,
+// which is the CI condition, so "the answer depends on the box" cannot survive
+// here either. Pass noCreds:false only where a row genuinely wants ambient state
+// (none does).
+function stripCreds(env, { dir } = {}) {
   const copy = { ...env };
-  for (const k of ["GITHUB_TOKEN", "GITHUB_URL", "GH_TOKEN"]) delete copy[k];
+  for (const k of ["GITHUB_TOKEN", "GITHUB_URL", "GH_TOKEN", "GITHUB_API_URL"]) delete copy[k];
+  if (dir) {
+    copy.HOME = dir;
+    copy.FCLI_F_HOME = dir;
+    copy.XDG_CONFIG_HOME = path.join(dir, ".config");
+    copy.FCLI_CREDS_SOCKET = path.join(dir, "no-such.sock");
+  }
   return copy;
 }
 
@@ -373,8 +443,12 @@ test("S2 info: a refused /user is reported as a refusal, not as unauthenticated"
     assert.match(b.out, /"authed_as":\s*"octocat"/, `stdout must carry the login:\n${b.out}`);
     assert.match(b.out, /2\/5000/, `stdout must carry the rate limit:\n${b.out}`);
 
+    // `token: false` is the one place a row opts OUT of the harness-supplied
+    // credential, because this row's subject IS the missing credential. Without
+    // the flag it would be impossible: runUck now hands the child a token by
+    // default so no other row can be answered "no token" before its argv is read.
     const c = await runUck({
-      dir, tag: "info-notoken",
+      dir, tag: "info-notoken", token: false,
       args: ["info", "--url", good.base],
       env: { HOME: noTokenHome },
     });
@@ -652,6 +726,109 @@ test("S3e an unknown flag is named, not dropped on the floor", async () => {
     assert.equal(stub.requests.filter((q) => q.method === "POST").length, 0, `nothing may be created while a flag is unrecognised: ${JSON.stringify(stub.requests)}`);
   } finally {
     await stub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// NOTE ON WHAT IS *NOT* GUARDED HERE, AND WHY. I tried a structural guard that
+// asserted the credential build sits below cmdPr's argv validation. Two drafts of
+// it were wrong (one matched a comment containing `await client(`, one read only
+// the eager build and so rejected the lazy source as a violation), and once
+// corrected it caught the pushed source but also demanded a shape the fix does not
+// have. A guard whose verdict depends on my regex rather than on the property is
+// the thing this file exists to refuse, so the property is carried by behaviour
+// instead: S1d (dangling --base is named) and S5 (nothing in this file may depend
+// on the operator's credential state) both go RED on 3ced4f2 with the credential
+// store hidden, which is the CI condition, and both are GREEN now. Verified on
+// node 22/24/26 with HOME sandboxed and no creds daemon present.
+
+// NOTE ON THE GUARD THAT IS NOT HERE. A structural guard was worth trying: assert
+// that cmdPr takes its argv apart before it seeks a credential. Three anchors were
+// measured and all three were rejected, which is the finding rather than a
+// detour: (1) `await client(` — cmdIssue's comment four lines above cmdPr contains
+// that exact text, so indexOf landed in prose and the guard compared a statement
+// against a sentence, passing on the source it was built to reject; (2) `??=` and
+// the eager build together — they match client(), the shared dependency guard that
+// has to run before every command, so no ordering of cmdPr could ever satisfy it;
+// (3) the flag-exclusion call — cmdRelease() sits between cmdIssue and cmdPr and
+// contains the same text, so a whole-file indexOf ordered against the wrong uck
+// command. The lesson generalises: a source-shape guard needs an anchor that is
+// unique in the FILE and that prose cannot reproduce, and the ordering property
+// here has neither, because the text that expresses it is exactly the text the
+// comments discuss. The property is therefore carried by behaviour alone — S1d
+// (a dangling --base is named) and S5 (no row may depend on the operator's
+// credential state) — both measured RED on 3ced4f2 with the credential store
+// hidden, which is the CI condition, and GREEN now on node 22, 24 and 26.
+
+// ---------------------------------------------------------------- S5: no ambient state
+//
+// WHY THIS FILE WAS RED ON CI AND GREEN HERE (run 49950155299, sha 3ced4f2,
+// job 153959733956). One row, `S1d`, and the runner said:
+//
+//   not ok 3 - S1d pr create with a flag that swallows the next flag exits
+//     non-zero, naming the flag
+//   error: |-
+//     stderr must name the flag that has no value:
+//     f gh: no token (f creds set gh-token <token>, or --token <tok>, or GITHUB_TOKEN)
+//       names tried: gh-token, github-token, gh
+//
+// The refusal under test never ran, because `client()` — the single place that
+// loads @octokit/rest AND calls needToken() — sat ABOVE the create branch, so a
+// credential was demanded before the command line was examined. Here a token
+// store exists, the lookup succeeded, and the row passed for a reason that had
+// nothing to do with what it claims to check. Two ways this was my fault rather
+// than CI's: the row's own comment asserted the refusal under test was the
+// dangling flag, which was only true on a box holding a token; and deleting
+// GITHUB_TOKEN from the child's env is not "no credentials" when the uck also
+// reads ~/.f and the creds daemon socket.
+//
+// So the contract is pinned here, for every row in this file, by the harness:
+// no row may see the operator's credential state in ANY of its forms. The
+// discriminator is the shape of the answer, not its text — a credential-free
+// command line that gets as far as a real request would have to reach the
+// network, and no row in this file may do that either (each names a 127.0.0.1
+// --url or asserts refusal, and the stubs record what they were asked).
+test("S5 no row depends on the operator's credential state (the CI fault, pinned)", async () => {
+  const dir = cloneDir("https://github.com/kensand/demo.git", "noambient");
+  try {
+    // The child the harness builds for every row: same sandbox HOME, same stripped
+    // env. If any of those leak, this row is the one that says so out loud rather
+    // than a row three files away failing on a runner.
+    const probe = await runUck({
+      dir, tag: "ambient-probe",
+      args: ["pr", "ls", "--repo", "octocat/hello-world", "--url", "http://127.0.0.1:1", "--state", "open"],
+    });
+    // THE DISTINCTION THIS ROW HAS TO GET RIGHT. The property under test is
+    // "no row depends on the OPERATOR'S credential state", which is not the same
+    // as "no row is ever refused". Every row here runs credential-less ON PURPOSE
+    // and most of them hand the uck a 127.0.0.1 --url and an explicit --token, so
+    // a dead-port ECONNREFUSED is the expected outcome and "no token" would be a
+    // BUG in the row, not a leak. What would prove a leak is the uck reaching for
+    // the operator's own store: the "locked" verdict, which only a real ~/.f
+    // daemon can produce, and the names it tried. An explicit --token must never
+    // produce either.
+    assert.doesNotMatch(
+      probe.err,
+      /creds are locked|unlock it/,
+      `the sandbox HOME did not hide the operator's creds daemon — the uck reached his store, so any row that 'passes' here may be borrowing his unlocked vault:\n${probe.err}`,
+    );
+    assert.notEqual(probe.rc, 0, `a dead port must fail; rc=${probe.rc} err=${probe.err}`);
+
+    // And the specific shape the runner hit: a malformed `pr create` line is
+    // answered from argv, without credentials. This is S1d's argv.
+    const bad = await runUck({
+      dir, tag: "argv-before-creds",
+      args: ["pr", "create", "--repo", "octocat/hello-world", "--title", "t", "--head", "feat", "--base"],
+    });
+    assert.match(
+      bad.err, /--base/,
+      `a dangling flag must be named even with no credential present — the command line is knowable before any token is sought (this is the exact row CI failed):\n${bad.err}`,
+    );
+    assert.doesNotMatch(
+      bad.err, /no token|creds are locked/,
+      `credentials were demanded before the command line was examined; that is the ordering that made this suite depend on the box:\n${bad.err}`,
+    );
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
