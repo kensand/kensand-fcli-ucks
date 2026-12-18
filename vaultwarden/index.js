@@ -687,12 +687,23 @@ async function openVault({ quiet = false, forceUnlock = false, allowInsecureHttp
     // invalid_grant. Do not call refresh() speculatively; only do it when the bearer token
     // actually failed, and store the replacement before anything else can throw.
     let payload = await api.ciphers().catch(async (e) => {
-      if (!/HTTP 401|HTTP 403/.test(String(e?.message))) throw e;
+      // Fail LOUD on a stale SSO session. Treating a dead token as "no such item/field" is the
+      // worst possible failure: it reports a session/auth outage as a claim about the vault's DATA
+      // ("item has no username") when the truth is "I never got to read the vault." That once sent
+      // an agent to assert a populated login.username was empty. Only 401/403 (token aged out) may
+      // fall through to a single refresh; everything else (429/rate-limit, refused request) throws.
+      const m = String(e?.message ?? e);
+      if (!/HTTP 401|HTTP 403/.test(m)) {
+        if (/HTTP 429|too many|rate.?limit/i.test(m))
+          throw new Error(`vault logins are rate-limited (HTTP 429): the cached SSO session is expired and a fresh token is blocked right now. WAIT several minutes (retrying extends the lockout), then re-run — or re-authenticate with 'f vaultwarden sso login'. Until then the vault is UNREADABLE and "no such item" here is NOT a statement about the data.`);
+        throw new Error(`cannot reach the vault (token rejected, not expired-but-refreshable): ${m.split("\n")[0]}`);
+      }
       const refreshed = await api.refresh().catch((e2) => {
         process.stderr.write(`token refresh failed: ${String(e2.message).split("\n")[0].slice(0, 120)}\n`);
         return false;
       });
-      if (!refreshed) return null;
+      if (!refreshed)
+        throw new Error(`the stored SSO session is EXPIRED and its refresh token is refused — the vault cannot be read and "no such item/field" would be FALSE. Re-authenticate: 'f vaultwarden sso login'.`);
       await persistSsoTokens(api);
       return await api.ciphers().catch(() => null);
     });
