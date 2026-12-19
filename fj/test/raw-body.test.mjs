@@ -275,9 +275,14 @@ test("a query string written in the path survives a body", async () => {
 // server rather than lecture the caller.
 // ---------------------------------------------------------------------------
 test("GET/DELETE are untouched: keys stay query params, no body required", async () => {
-  const g = await fj(["GET", "repos/fake/owner-repo/issues", '{"state":"open","limit":5}']);
+  // `limit=` was swapped for `page=` here, not deleted: this row's duty is the
+  // argument FORM (a JSON object becomes a query string, no body), and `page=` is a
+  // query param fj still relays. `limit=` is refused before the request is built —
+  // it silently caps the page on Forgejo/Gitea — and row "limit= on a raw GET is
+  // refused" below owns that behaviour.
+  const g = await fj(["GET", "repos/fake/owner-repo/issues", '{"state":"open","page":2}']);
   assert.equal(g.code, 0, `exit ${g.code}; stderr: ${g.err}`);
-  assert.match(g.requests[0]?.url || "", /\?state=open&limit=5$/, `url: ${g.requests[0]?.url}`);
+  assert.match(g.requests[0]?.url || "", /\?state=open&page=2$/, `url: ${g.requests[0]?.url}`);
   assert.equal(g.requests[0]?.body, "", "a GET must not grow a body");
 
   const d = await fj(["DELETE", PATCH]);
@@ -466,9 +471,25 @@ test("a non-pair token among key=value arguments refuses instead of vanishing", 
 
 // GET keeps the read-side behaviour whatever the argument form: pairs are query params.
 test("key=value on GET stays a query string", async () => {
-  const r = await fj(["GET", "repos/fake/owner-repo/issues", "state=open", "limit=5"]);
+  const r = await fj(["GET", "repos/fake/owner-repo/issues", "state=open", "page=2"]);
   assert.equal(r.code, 0, `exit ${r.code}; stderr: ${r.err}`);
-  assert.match(r.requests[0]?.url || "", /\?state=open&limit=5$/, `url: ${r.requests[0]?.url}`);
+  assert.match(r.requests[0]?.url || "", /\?state=open&page=2$/, `url: ${r.requests[0]?.url}`);
+});
+
+// The argument form does NOT decide whether `limit=` is honoured: a bare pair and a
+// JSON object reach the same refusal, because both land in the composed query. Pinned
+// here (raw-path) as well as in the pagination suite so the rule cannot be reintroduced
+// on one spelling only.
+test("limit= is refused in both argument forms, so the form cannot smuggle a capped read", async () => {
+  const pair = await fj(["GET", "repos/fake/owner-repo/issues", "state=open", "limit=5"]);
+  assert.equal(pair.code, 1, `a bare limit= pair exited ${pair.code}; out: ${pair.out}`);
+  assert.equal(pair.requests.length, 0, `a capped read went out: ${pair.requests.map((x) => x.url).join(" ")}`);
+  assert.match(pair.err, /limit=5/, `the refusal did not name the caller's own number: ${pair.err}`);
+
+  const obj = await fj(["GET", "repos/fake/owner-repo/issues", '{"state":"open","limit":5}']);
+  assert.equal(obj.code, 1, `a JSON limit= exited ${obj.code}; out: ${obj.out}`);
+  assert.equal(obj.requests.length, 0, `a capped read went out: ${obj.requests.map((x) => x.url).join(" ")}`);
+  assert.match(obj.err, /limit=5/, `the refusal did not name the caller's own number: ${obj.err}`);
 });
 
 // `{"body":{}}` has content (an object with no fields) and does reach the instance,

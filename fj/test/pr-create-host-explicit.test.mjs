@@ -189,7 +189,13 @@ test("4B an accepted pr create exits 0 and reports the PR (control for 4A)", asy
     assert.equal(r.code, 0, `an accepted create must exit 0; got ${r.code}. stderr: ${r.err}`);
     assert.match(r.out, /91/, `stdout must carry the PR number:\n${r.out}`);
     assert.match(r.out, /http:\/\/127\.0\.0\.1\/inst\/pr\/91/, `stdout must carry the URL the instance returned:\n${r.out}`);
-    assert.equal(r.err, "", `a success must not write stderr:\n${r.err}`);
+    // "a success must not write a diagnostic to stderr". The pages=/rows= census
+    // line is allowed there on purpose (item 265: it must not pollute stdout, where
+    // `| jq` reads the answer), so the assertion is scoped to it and then requires
+    // it to be the whole of stderr — which still catches any real diagnostic.
+    const notTally = r.err.split("\n").filter((l) => l.trim() && !/^pages=\d+ rows=\d+/.test(l));
+    assert.equal(notTally.join("\n"), "", `a success wrote a diagnostic to stderr:\n${notTally.join("\n")}`);
+    assert.match(r.err, /^pages=\d+ rows=\d+/m, `the duplicate probe is a list read and must report its census:\n${r.err}`);
   } finally {
     await stub.close();
     fs.rmSync(clone, { recursive: true, force: true });
@@ -222,7 +228,9 @@ test("4C --repo naming a host decides the instance: the same argv from two clone
   try {
     const a = await runFj(argv, { cwd: rightHost });
     assert.equal(a.code, 0, `condition A: the caller named the instance this clone already resolves, so the create must go through. rc=${a.code}\nstdout ${JSON.stringify(a.out)}\nstderr ${a.err}`);
-    assert.equal(a.err, "", `condition A: nothing was refused, so stderr must be silent:\n${a.err}`);
+    // Same scoping as 4B: allowed to carry the census line, nothing else.
+    const diagA = a.err.split("\n").filter((l) => l.trim() && !/^pages=\d+ rows=\d+/.test(l));
+    assert.equal(diagA.join("\n"), "", `condition A: nothing was refused, so stderr must carry no diagnostic:\n${diagA.join("\n")}`);
     const postsA = stub.requests.filter((q) => q.method === "POST");
     assert.equal(postsA.length, 1, `condition A: the NAMED instance must receive exactly one create: ${JSON.stringify(stub.requests.map((q) => q.method + " " + q.url))}`);
 
