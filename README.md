@@ -15,6 +15,7 @@ every uck dir here into `~/.f/ucks/kensand-fcli-ucks/<name>/`.
 | `f mqtt` | MQTT broker (retained topics, live subscribe, current value, HA discovery configs). See [`mqtt/SKILL.md`](./mqtt/SKILL.md). |
 | `f ssh` | ssh/scp/rsync with a private key from the creds store; loads it into ssh-agent so it never hits disk. See [`ssh/SKILL.md`](./ssh/SKILL.md). |
 | `f ddg` | Search DuckDuckGo from the CLI (web + image results, `--json`), zero deps, via the no-JS html/lite endpoints. See [`ddg/SKILL.md`](./ddg/SKILL.md). |
+| `f merge-cov` | did the content approved in a PR actually land in the merge, path by path, and what else came with it. PR-scoped ladder (`COVERED` / `COVERED-WITH-RIDE-IN` / `NOT-COVERED` / `NEEDS-HUMAN` / `REFUSE`), squash and non-merge shapes refuse, `--pr <n>` resolves operands from the git host. Self-grades against 31 fixtures plus a cheater battery. See [`merge-cov/SKILL.md`](./merge-cov/SKILL.md). |
 
 ## Adding a uck
 

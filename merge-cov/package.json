@@ -1,0 +1,13 @@
+{
+  "name": "kensand-fcli-ucks-merge-cov",
+  "type": "module",
+  "description": "f merge-cov: did the content approved in a PR land in the merge, path by path, and what else came with it",
+  "main": "index.js",
+  "keywords": [
+    "fcli-uck"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-reporter=tap test/"
+  }
+}
