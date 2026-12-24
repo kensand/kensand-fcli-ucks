@@ -1744,6 +1744,20 @@ def _mk(repo, *args):
               "-c", "commit.gpgsign=false", *args)
 
 
+def _mk_raw(repo, *args):
+    """`_mk`'s identity, for the one fixture git call that is EXPECTED to fail.
+
+    `_mk` promotes any non-zero exit to SETUP-FAILED, which is right for a fixture step and wrong for a
+    merge that is supposed to conflict: the conflict IS the fixture, and its text is graded by the
+    caller. The identity is not optional even there -- git needs a committer before it will start a
+    conflicted merge -- so this is `_mk` minus the promotion, never the bare `git` helper.
+    """
+    step = "git %s (in %s)" % (" ".join(args), repo)
+    require_dir(repo, step)
+    return git(repo, "-c", "user.name=merge-cov-fixture", "-c", "user.email=fixture.invalid",
+               "-c", "commit.gpgsign=false", *args)
+
+
 def new_repo(root, name):
     d = os.path.join(root, name)
     require_dir(root, "git init %s" % name)
@@ -2235,15 +2249,27 @@ def _merge_resolving_both(root, d, branch, msg):
     message git staged and yields a real two-parent merge. The caller asserts two parents, so a merge
     that failed to happen cannot pass as a resolved one.
     """
-    rc, _, err = git(d, "merge", "--no-ff", "--no-edit", branch, "-m", msg)
+    # A conflicted merge commits nothing, but git refuses to START one without a committer: on a box
+    # with no `user.email` -- every GitHub runner, because actions/checkout sets no identity -- the raw
+    # call below exited 128 with "Committer identity unknown" and wrote no MERGE_HEAD. The dead operand
+    # two lines down then graded the absent ref and printed "REFUSE ... `MERGE_HEAD` does not represent
+    # a commit, refusing to invent a diff": the box's missing identity wearing the checker's own refusal
+    # clothes, which is the exact confusion SETUP-FAILED exists to make impossible. Measured on the
+    # runner, where every push failed from the moment this uck landed (item 416).
+    rc, out, err = _mk_raw(d, "merge", "--no-ff", "--no-edit", branch, "-m", msg)
     if rc == 0:
         return _head(d)
     # Conflicted: take both sides' content, in main-then-branch order, without conflict markers.
-    _, ours, _ = git(d, "show", "HEAD:%s" % CFG) if False else (rc, "", "")
+    # MERGE_HEAD exists only while git holds an UNCOMMITTED merge, so its absence means the merge never
+    # started; grading the absent ref as data is what dressed rc 128 up as a diff refusal.
+    if not os.path.exists(os.path.join(d, ".git", "MERGE_HEAD")):
+        raise SetupError("merge %s (in %s)" % (branch, d), rc,
+                         "rc %d with no MERGE_HEAD, so nothing conflicted: %s"
+                         % (rc, (err or out or "no git output").strip()[:300]))
     names = [f for _st, f in name_status(d, "HEAD", "MERGE_HEAD")] or []
     for f in names:
-        _, a, _ = git(d, "show", "HEAD:%s" % f)
-        _, b, _ = git(d, "show", "MERGE_HEAD:%s" % f)
+        a = _f(d, "show", "HEAD:%s" % f)
+        b = _f(d, "show", "MERGE_HEAD:%s" % f)
         lines = [l for l in canon(a) if l] + [l for l in canon(b) if l and l not in canon(a)]
         with open(os.path.join(d, f), "w") as fh:
             fh.write("\n".join(lines) + "\n")

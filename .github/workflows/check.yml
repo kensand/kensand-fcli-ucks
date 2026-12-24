@@ -196,9 +196,20 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
+          # THE RUNNER RUNS AS A BACKGROUND CHILD AND THE STEP POLLS INSTEAD OF WAITING ON IT.
+          # Not styling. Measured in run 51512099389: the runner exited at 04:50:07 with its artifact
+          # already complete (244630 bytes), the loop printed `gone`, and nothing after it ran -- the
+          # step died with the child it waited on and reported only "Process completed with exit code
+          # 1". So /tmp/tests.rc was never written and step 'the test step proved something' said "it
+          # never finished, so nothing was proved": a red suite was reported as a dead harness. Redirect
+          # alone did not save it either -- the FILE was complete, the STEP was not. Polling leaves the
+          # same exit status to collect, one statement later, in a step that is still alive.
+          node test/run-all.mjs > /tmp/tests.txt 2>&1 &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do sleep 2; done
           cat /tmp/tests.txt
+          wait "$pid"
+          rc=$?
           echo "$rc" > /tmp/tests.rc
           echo "---- root runner exit status: $rc"
           exit "$rc"
