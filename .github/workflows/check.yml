@@ -222,7 +222,14 @@ jobs:
           # depend on a statement that might not run. If the runner still loses it, the remaining
           # explanation is the one local testing keeps refuting, and that is worth a line in the log.
           echo 127 > /tmp/tests.rc
-          { node test/run-all.mjs > /tmp/tests.txt 2>&1; rc=$?; echo "$rc" > /tmp/tests.rc; echo "---- root runner exit status: $rc"; } &
+          # `node` runs as a CHILD OF A SHELL, not as a brace group. The measured reason (run 51519926833,
+          # the previous attempt): with `{ node ...; echo "$rc" > /tmp/tests.rc; } &` the group's own
+          # statements never executed -- the artifact was empty and /tmp/tests.rc kept the leftover 127 --
+          # while the outer shell survived to run `cat` and `exit`. In bash, a `{ ...; } &` with a single
+          # command is the command itself, so node inherited the background's pid and whatever signal took
+          # node out took the writer with it. An intermediate shell means the writer is a different process
+          # from the one that gets the traffic.
+          ( node test/run-all.mjs > /tmp/tests.txt 2>&1; rc=$?; echo "$rc" > /tmp/tests.rc; echo "---- root runner exit status: $rc" ) &
           wait "$!"
           cat /tmp/tests.txt
           exit "$(cat /tmp/tests.rc)"
