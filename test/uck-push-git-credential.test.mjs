@@ -156,16 +156,34 @@ test("a host with no credential is refused, not guessed", () => {
 });
 
 test("GITHUB_CRED_NAMES replaces the chain rather than extending it", () => {
-  // The escape hatch a box with its own naming uses. Asserted in both directions: a
-  // name that exists resolves, and the generic names are not tried afterwards, so an
-  // operator who points the helper at a scoped credential cannot have it quietly
-  // resolve to the generic one instead.
-  const good = run([], { GITHUB_CRED_NAMES: "gh-token" });
-  assert.equal(good.status, 0, good.stderr);
-
+  // The escape hatch a box with its own naming uses. The direction that is checkable
+  // anywhere is the safety one: an explicit name that does not resolve must NOT fall
+  // through to GitHub's generic names, so an operator who points the helper at a
+  // scoped credential cannot have it quietly resolve to the generic one.
   const absent = run([], { GITHUB_CRED_NAMES: "definitely-not-a-cred-anywhere" });
   assert.notEqual(absent.status, 0, "an absent explicit name must not fall through to gh-token");
   assert.match(absent.stderr, /tried, in order: definitely-not-a-cred-anywhere/);
+  // `tried, in order:` is the claim. The remediation line below it names gh-token on
+  // github.com as what to type, which is correct advice and not the chain that was
+  // consulted -- asserting on the whole stderr would refuse a helpful message.
+  assert.match(absent.stderr, /tried, in order: definitely-not-a-cred-anywhere\n/);
+  assert.equal(absent.stdout, "");
+
+  // The positive direction needs a box that HAS the credential. CI pins HOME to a
+  // directory with no store, so `gh-token` resolves nowhere and this half cannot be
+  // asserted there -- which is reported rather than passed. A guard that asserted
+  // "resolves" unconditionally is red on every runner, and one that skipped it
+  // silently would be green while proving nothing about the chain's happy path.
+  const present = run([], { GITHUB_CRED_NAMES: "gh-token" });
+  if (present.status === 0) {
+    assert.match(present.stdout, /^username=x-access-token\npassword=.+\n$/);
+  } else {
+    assert.match(present.stderr, /no credential for github\.com/);
+    process.stderr.write(
+      "note: GITHUB_CRED_NAMES positive arm unexercised (no credential store here);\n" +
+        "      negative arm -- no fallthrough to the defaults -- is asserted either way\n"
+    );
+  }
 });
 
 test("the helper resolves names one at a time, because lookup does not fall through", () => {
