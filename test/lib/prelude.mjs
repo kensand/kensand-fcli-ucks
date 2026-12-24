@@ -37,22 +37,50 @@ export const RECORD = { fetch: [], child: [], asked: [], env: {} };
 // "offline" includes localhost: a dev box routinely runs the very thing under test (a
 // blender server on 9876, an uptime-kuma, a grocy), in which case an "offline" assertion
 // silently grades the live system. A suite that WANTS to talk to a local fixture sets
-// F_ALLOW_LOCAL_NET=1 with a port list; anything else on 127.0.0.0/8 or ::1 is refused.
-let LOCAL_PORTS = null;
+// F_ALLOW_LOCAL_NET to a comma-separated list of ports or host:port pairs (e.g.
+// `9876,127.0.0.1:54321`); anything else on 127.0.0.0/8 or ::1 is refused. A port of 0
+// (e.g. `127.0.0.1:0`) allows any ephemeral port for that host: a fixture that calls
+// listen(0) only learns its real port after the allow-list is built, so matching the
+// literal 0 against the OS-assigned port would reject the very fixture the suite meant
+// to allow.
+const LOCAL_ALLOW = [];
 if (process.env.F_ALLOW_LOCAL_NET) {
-  LOCAL_PORTS = new Set(
-    process.env.F_ALLOW_LOCAL_NET.split(",").map((s) => s.trim()).filter(Boolean),
-  );
+  for (const raw of process.env.F_ALLOW_LOCAL_NET.split(",")) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    let host = null;
+    let port = entry;
+    if (entry.startsWith("[")) {
+      const end = entry.indexOf("]");
+      if (end > 0) {
+        host = entry.slice(1, end);
+        port = entry.slice(end + 1).replace(/^:/, "");
+      }
+    } else if (entry.includes(":")) {
+      const i = entry.lastIndexOf(":");
+      host = entry.slice(0, i);
+      port = entry.slice(i + 1);
+    }
+    LOCAL_ALLOW.push({
+      host: host == null ? null : host.replace(/^\[|\]$/g, "").toLowerCase(),
+      port: String(port),
+    });
+  }
 }
 const LOCAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
-function localGuard(host, port) {
-  const h = String(host ?? "").replace(/^\[|\]$/g, "");
+export function localGuard(host, port) {
+  const h = String(host ?? "").replace(/^\[|\]$/g, "").toLowerCase();
   if (!LOCAL_HOSTS.has(h) && !h.startsWith("127.")) return;
-  if (LOCAL_PORTS && LOCAL_PORTS.has(String(port))) return;
+  const p = String(port);
+  for (const rule of LOCAL_ALLOW) {
+    if (rule.host != null && rule.host !== h) continue;
+    if (rule.port === "0" || rule.port === p) return;
+  }
   throw new Error(
     `prelude: blocked a loopback connect to ${h}:${port} — an offline suite must not reach a ` +
-      `real service, and on a dev box localhost is where the real one lives. Use F_ALLOW_LOCAL_NET=<port> ` +
-      `in the suite (and make the uck addressable on an ephemeral port), or skip the row.`,
+      `real service, and on a dev box localhost is where the real one lives. Use ` +
+      `F_ALLOW_LOCAL_NET=<port|host:port> in the suite (0 allows an ephemeral fixture port), ` +
+      `or skip the row.`,
   );
 }
 
