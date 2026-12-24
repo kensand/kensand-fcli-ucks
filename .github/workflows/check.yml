@@ -196,6 +196,10 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
+          echo "==== child env census (what CI hands the nested runner) ===="
+          env | sort | grep -Ei '^(NODE|NPM|CI_|GITHUB|FCLI|FORCE_COLOR|LANG|LC_|TERM|TZ|HOME)' | sed 's/\(TOKEN\|SECRET\|PASSWORD\)=.*/\\1=<redacted>/'
+          echo "==== node execArgv ===="
+          node -e 'console.log(JSON.stringify({v:process.version,execArgv:process.execArgv,argv:process.argv,stdin:process.stdin.isTTY,stdout:process.stdout.isTTY}))'
           node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
           cat /tmp/tests.txt
