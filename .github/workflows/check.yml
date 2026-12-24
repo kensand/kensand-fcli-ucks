@@ -210,9 +210,6 @@ jobs:
           # (test/run-all.mjs, recordVerdict), which is the only place it can be recorded from given that
           # this shell has been observed not to survive the command below it.
           #
-          # `|| echo` is not a swallow: a runner killed by a signal exits 128+n and writes its own file
-          # with the same number. The fallback only fires when that write never happened, and it says so
-          # in the artifact rather than leaving the next step to guess.
           export FCLI_VERDICT_FILE=/tmp/tests.rc
           export FCLI_PROGRESS_FILE=/tmp/suites.progress
           # `&& echo` ONLY: never `||`. The runner's last act is to append its own marker to the artifact
@@ -220,11 +217,26 @@ jobs:
           # the runner could not write it — and a `||` here also fires whenever the RUN is red, which is a
           # verdict, not a missing record. Run 51526527839 printed both markers on a red run for exactly
           # that reason: one from the runner, one from a step that could not tell red from absent.
-          node test/run-all.mjs > /tmp/tests.txt 2>&1 \
+          # `> file` alone, NOT `> file 2>&1`. This is the one difference from the shape that ran green
+          # (run 50510628666, main 143877e, 128 s, whose step log holds the suite table live and whose
+          # step shell lived to print its own exit-status line). With `2>&1` the suites' output — the TAP,
+          # the warnings, the per-test noise, most of the bytes — is redirected into the file and the step's
+          # stdout sees nothing until `cat`. Without it, that stream keeps going to the runner's pipe, and
+          # a pipe write is delivered as it happens instead of waiting for a userspace buffer to drain at
+          # exit. Same suites, same table, one stream returned to where the green run had it.
+          # The discriminator is stated, not assumed: bytes delivered to the step's stdout during the run.
+          # It separates the green run from every red one, and wall time (99-213 s across both sets) does
+          # not. If this loses too, the finding goes to kenny as a harness question and the next move is
+          # one job per uck plus an artifact-gathering job, not another edit to these lines.
+          node test/run-all.mjs > /tmp/tests.txt \
             && echo "---- root runner exit status: 0 (the step saw the runner exit cleanly)" >> /tmp/tests.txt
           # Read back, not remembered: if this shell is killed, the file already holds the truth, and the
           # next step grades the file rather than a message in a log that may not exist.
           echo "recorded by the runner: $(cat /tmp/tests.rc 2>/dev/null || echo 'NOTHING - the runner died before recording')"
+          # The table is replayed here for the log, exactly as the step has always done. On the runner this
+          # lands after the suites' live stream, so the table arrives in a burst at the end and the
+          # ordering inside the step log is not the order things happened. The artifact is the record; this
+          # is a convenience, which is worth knowing when reading a red step's log.
           cat /tmp/tests.txt
           exit "$(cat /tmp/tests.rc 2>/dev/null || echo 1)"
 
