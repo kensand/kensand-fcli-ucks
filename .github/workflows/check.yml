@@ -128,6 +128,9 @@ jobs:
           # logs into.
           export HOME=/tmp/f-ci-home
           mkdir -p "$HOME"
+          ( for i in $(seq 1 40); do echo "heartbeat $i $(date -u +%T) tests.txt=$(wc -c < /tmp/tests.txt 2>/dev/null || echo 0)B rc=$(cat /tmp/tests.rc 2>/dev/null || echo none)"; sleep 5; done ) &
+          HB=$!
+          trap "kill $HB 2>/dev/null" EXIT
           # Redirect, and do NOT pipe. Piping was my first attempt here and it is
           # wrong in a way that cost a day: with stdout a pipe, this repo's root
           # runner's output is NOT reproducible. Measured in node:22 as a uid with no
