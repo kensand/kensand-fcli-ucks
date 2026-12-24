@@ -909,7 +909,7 @@ export function cmdAdd(a) {
   }
   out(`${name} ${replaced ? "updated" : "added"} -> ${targetOf(route)}${route.filter ? ` filter:${route.filter.path} ${route.filter.op}` : ""}${route.secret ? " secret:set" : ""}`);
   out(CONFIG_PATH);
-  out(`restart the receiver to load it: systemctl --user restart ${UNIT_NAME}`);
+  out("loads within a second, no restart needed");
   return 0;
 }
 
@@ -1002,7 +1002,7 @@ export function cmdRm(a) {
     return fail(`${CONFIG_PATH}: ${e.message}`);
   }
   out(`${name} removed`);
-  out(`restart the receiver to unload it: systemctl --user restart ${UNIT_NAME}`);
+  out("unloads within a second, no restart needed");
   return 0;
 }
 
@@ -1262,7 +1262,7 @@ export const HOOK_USAGE =
   "  GET /health · GET /hooks\n" +
   "  unknown route 404 · bad token 401 · filter miss 202 with no wake\n" +
   "  filter ops: = != in contains exists · ops and {path.to.field} in --subject\n" +
-  "  a route change needs: systemctl --user restart " + UNIT_NAME + "\n" +
+  "  route changes load within a second, no restart needed\n" +
   "exit: 0 ok · 1 refused or failed · 2 usage\n";
 
 // Entry from the uck's run(): `hook` plus its subcommand tokens.
