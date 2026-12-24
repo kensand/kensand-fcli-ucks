@@ -1745,20 +1745,6 @@ def _mk(repo, *args):
 
 
 def _mk_raw(repo, *args):
-    """`_mk`'s identity, for the one fixture git call that is EXPECTED to fail.
-
-    `_mk` promotes any non-zero exit to SETUP-FAILED, which is right for a fixture step and wrong for a
-    merge that is supposed to conflict: the conflict IS the fixture, and its text is graded by the
-    caller. The identity is not optional even there -- git needs a committer before it will start a
-    conflicted merge -- so this is `_mk` minus the promotion, never the bare `git` helper.
-    """
-    step = "git %s (in %s)" % (" ".join(args), repo)
-    require_dir(repo, step)
-    return git(repo, "-c", "user.name=merge-cov-fixture", "-c", "user.email=fixture.invalid",
-               "-c", "commit.gpgsign=false", *args)
-
-
-def _mk_raw(repo, *args):
     """`_mk`'s identity, for the two fixture git calls that are EXPECTED to fail.
 
     `_mk` promotes any non-zero exit to SETUP-FAILED, which is right for a fixture step and wrong for a
