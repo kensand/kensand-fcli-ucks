@@ -213,13 +213,23 @@ jobs:
           #                    -- it is not about where the write statement sits -- and node in the
           #                    background does not survive this step at all.
           #
-          # Foreground is the shape with runner evidence of working: it is what produced complete step-7
-          # logs on every run through 143877e, including one where a suite was red and step 8 correctly
-          # reported the exit status. No mechanism for the background losses has been demonstrated; the
-          # twelve local harnesses I ran (both shapes, four signals, killed during and after the child)
-          # lost nothing, so this is decided by runner evidence rather than by a local repro. If the
-          # foreground shape loses the write again, the next thing to suspect is the ~104 s silence before
-          # the artifact flushes, not the process topology.
+          # Why foreground and not a cleverer arrangement: it is the ONLY shape with runner evidence of
+          # the write happening. Run 50510628666 (main, 143877e, green) contains both lines this step
+          # exists to print -- `---- root runner exit status: 0` and step 8's
+          # `---- root runner exit status (from step 'test suites'): 0` -- read back from the file. Every
+          # shape that writes after a background child has lost the file on the runner (three attempts,
+          # 51514112086 / 51519926833 / 51520413801) while never losing it in twelve local harnesses. So
+          # this is decided by runner evidence, not by a local repro, and no mechanism has been proven.
+          #
+          # WHAT IS STILL BROKEN, AND THIS STEP CANNOT FIX IT: since the merge-cov commit (a3c387e) every
+          # run's step 7 ends at the node line -- including this foreground shape, where the file write is
+          # one statement later. The step host does not get there. Until that changes, /tmp/tests.rc is
+          # absent and step 8 says "it never finished". That message is now provably about the harness, not
+          # the suite, because the table (when the runner flushed it, as in 51514112086) names the real
+          # failure: merge-cov's self-test exits 4, vaultwarden is INCOMPLETE, and slop is INCOMPLETE too
+          # (52/59 -- new this window). Fixing merge-cov does not make step 7 record a verdict; recording
+          # a verdict needs the step to survive its own last command, which is a workflow-shape question
+          # (run the suites in a composite action, or split the step) rather than a shell question.
           node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
           echo "$rc" > /tmp/tests.rc
