@@ -29,6 +29,8 @@ f orca ps [--since <age>] [--limit <n>]
                                     worktrees + each open agent and what it was asked
 f orca automations <verb>           ls|show|create|edit|remove|run|runs|cancel-run|
                                     watch-pr|trigger-options (flags verbatim)
+f orca hook <verb>                  local webhook receiver -> wakes a bot
+                                    serve|add|rm|ls|test|install|uninstall|status
 f orca <anything else>              raw passthrough to `orca ...`
 ```
 
@@ -189,6 +191,174 @@ patterns they document, so a raw-file scan reads a paragraph about a defect as a
 - `--status` takes `planned|in-progress|waiting|needs-you|done|canceled` (not `open`).
 - `item show --json` puts `version` deep in the payload — grep for `"version"`, do not assume line
   order when scripting `--expected-version`.
+
+## Webhooks: `f orca hook` (a local receiver that wakes a bot)
+
+A webhook from GitHub, cron, or another box arrives at a loopback HTTP server on this
+machine; the server looks up a named route and runs `orca orchestration send --to
+bot:<name> --type handoff`. No Orca Cloud, no tunnel, no cloud-side webhook config. It
+binds `127.0.0.1` unless you pass `--host`, so the reach options are `ssh -L`, a reverse
+proxy, or an explicit LAN bind.
+
+```sh
+f orca hook add ci --bot Maw \
+  --subject 'CI {body.workflow_run.name} {verdict}' \
+  --pick body.repository.name,workflow_run.name \
+  --filter 'body.action=completed' --secret 'shared-token'
+f orca hook install            # writes + enables ~/.config/systemd/user/f-orca-hook.service
+curl -X POST localhost:7788/hook/ci -H 'X-Hook-Token: shared-token' -d '{"action":"completed"}'
+```
+
+`POST /hook/<name>` gives `202 {queued:true, messageId}`; unknown route `404`; bad token
+`401` (header `X-Hook-Token` or `?token=`); a filter miss `202 {queued:false,
+filtered:true}` with no wake. `GET /health` and `GET /hooks` return names and filters,
+never secrets.
+
+Config lives in `~/.f/orca-hooks.json` (mode `0600`, overridable with `$F_ORCA_HOOKS`).
+Routes are read per request with a one-second cache, so `add` and `rm` take effect
+without a restart. That was not always true: the first version read the file once at
+startup, so a route the operator could see with `ls` answered `404` until something
+restarted, and the 404 was the only clue.
+
+### Verdicts: why a `completed` route cannot be trusted
+
+GitHub's `workflow_run` webhook reports `action=completed` for a **failed** run exactly
+as for a passing one; the outcome lives only in `workflow_run.conclusion`. The obvious
+route shape woke a bot about a broken build with a subject that read like a pass:
+
+```
+--subject 'CI failed on {body.repository.name}' --filter 'body.action=completed'
+  -> the delivered subject was "unit-live completed", at the end of a red run's window
+```
+
+The receiver therefore puts the verdict in the payload whether or not you asked:
+
+- `renderBody` leads with `workflow_run.conclusion`, `check_run.conclusion`, `status`,
+  `conclusion`, `result`, `state`, `outcome`, whichever the payload actually carries, or
+  says `no verdict in payload` when it carries none. An absent verdict and a passing one
+  must not look alike.
+- `{verdict}` in `--subject` resolves to that line without naming the field, so one route
+  works for Actions and for CI that calls the same thing `status`.
+- `add` warns when a route filters on an event field and its subject carries no result,
+  and notes when the filter still does not constrain the result. To wake only on red:
+  `--filter 'body.workflow_run.conclusion=failure'`.
+
+### The wake path, and why the sender handle matters
+
+`orchestration send` refuses a caller it cannot identify. Measured on orca 1.4.299:
+
+| caller | result |
+| --- | --- |
+| no identity, no `--from` | `no_active_sender_terminal` |
+| agent session + `--from <other>` | `consumer_fenced` ("would act as a different caller") |
+| systemd service + `--from <any handle>` | delivered |
+
+So `serve` passes `--from term_00000000-0000-0000-0000-000000000000` by default and
+strips any inherited agent-session env, because an inherited session wins and the send is
+refused. **A send to a handle that is not in `orca terminal list` still delivers** (25/25
+measured with the synthetic handle), so one fixed fake handle is fine for one-way wakes.
+
+### Replies: do not build reply plumbing on `From:`
+
+The handle a bot sees in `From:` is the receiver's synthetic one, and nothing can reply to
+it. Measured:
+
+- replying to a message whose sender is the zeros handle fails with `terminal_not_found`;
+  from an agent session the same reply is `consumer_fenced` when it carries the original
+  `--from`, and `terminal_not_found` without one
+- a `bot:<uid>` sender rejects replies too
+- `From:` is not a return address for a daemon sender at all: Orca refuses the reply and
+  tells you to `send --to <handle>`, which is the same dead end
+
+Reply-by-message-id is reliable only when the original sender is a live terminal, or a
+durable run/dispatch mailbox owned by the replying session. For webhook traffic the rule
+is: **results go out as a fresh `send` to a named target** (`bot:<name>`, `--chat <id>`, or
+`--item <n>`), never as a reply. That is why this receiver is one-way, and why `--chat` and
+`--item` exist: pin the wake to a chat the bot can answer from.
+
+### Addressing: `--item` versus `--chat`, and no retries
+
+`--item <n>` and `--chat <id>|new` are mutually exclusive ("Pass --item or --chat, not
+both"). A stale `--item` is refused by the CLI, so the receiver checks the item exists and
+falls back to `--chat new` **before** sending. Falling back after a failure is the
+double-delivery bug: one POST would then wake the bot twice. For the same reason a refused
+send returns `502` and nothing is retried. A caller that retries a slow POST can deliver
+twice, so anything that retries belongs behind a proxy that dedupes, not behind this.
+
+`--type status` delivers but **wakes nobody** (the receipt says "has this as information;
+nothing comes back"), and `add` says so when you choose it. The log distinguishes them:
+`matched woke` versus `matched informed`.
+
+### Repeat probes: not via a bot address
+
+A wake with `--chat new` **mints a fresh chat per send**. Probing the wake path ten times
+leaves ten chats. For repeated probes target a fixed `--chat <id>` (from `orca bot chats
+--bot <name>`) or a named session handle, and reserve `--chat new` for the route you ship.
+
+### The systemd unit (three traps, all measured)
+
+```
+ExecStart=/home/kenny/.local/share/maw-tools/bin/f orca hook serve --port 7788 --host 127.0.0.1 --sender term_00000000-…
+Environment=F_ORCA_HOOKS=/home/kenny/.f/orca-hooks.json
+Environment=ORCA_CLI_COMMAND=/home/kenny/.config/orca/cli/bin/orca
+Restart=on-failure
+```
+
+1. **`ExecStart` needs an absolute path.** systemd does not use the unit's own
+   `Environment=PATH` to find the program; it searches its compiled-in default PATH. A unit
+   with a bare `f` sat in auto-restart at `status=203/EXEC` with an empty journal. `install`
+   resolves the entry point against the invoking shell's PATH.
+2. **The unit must record `$F_ORCA_HOOKS`.** The service is a different process with a
+   different environment, so a custom config path has to be written into the unit or the
+   service silently serves the default file: measured as a shell holding 3 routes while
+   `/health` reported `routes:0`.
+3. **This box stores no user-journal entries**, so `journalctl --user -u f-orca-hook.service`
+   prints `-- No entries --` even while the receiver is healthy (a oneshot unit running
+   `/bin/echo` produced nothing either, and `orca-serve.service` shows the same). `f orca
+   hook status` reports `journal empty` instead of pointing at a place with no entries.
+
+### Body size and shape
+
+- The kernel's argv budget measured ~131 KB for one argument (delivered at 131 000 bytes,
+  `E2BIG` at 135 000, through bash and through node's spawn alike). The receiver caps an
+  incoming body at the route's `bodyCap` (default 4 KB, the raw-body cap) under a process
+  ceiling of 512 KB, and switches to `--body-file` above 96 KB.
+- Over the cap is `413` **with the connection kept**. Destroying the socket inside the data
+  handler is how a 413 becomes a socket hang up, and a `keepAlive` client that resets and
+  retries is also the double-delivery path.
+- A non-JSON body is carried as text. It is not coerced to `{}`, because an unparsable body
+  and an empty JSON object would then be indistinguishable in the wake.
+
+### Live check (what a working receiver prints)
+
+```
+$ f orca hook serve --port 7802
+2026-12-24 06:04:48 listening http://127.0.0.1:7802 routes:1 config:/tmp/hk-doc.json
+2026-12-24 06:04:48 sender: term_00000000-0000-0000-0000-000000000000 (synthetic: wakes deliver, a reply to it fails)
+2026-12-24 06:04:48 route ci -> bot:Maw filter:body.action = secret:set
+
+$ curl -s -X POST localhost:7802/hook/ci -H 'X-Hook-Token: demo-tok' \
+    -d '{"action":"completed","workflow_run":{"name":"check","conclusion":"failure"}, …}'
+{"queued":true,"route":"ci","messageId":"msg_8e641556bfae"}
+
+2026-12-24 06:03:56 ci matched woke bot:Maw msg:msg_8e641556bfae --chat 0399bb06-…
+2026-12-24 06:04:49 ci rejected bad-token secret:set
+2026-12-24 06:04:49 nope rejected unknown-route from:127.0.0.1
+2026-12-24 06:04:49 ci filtered body.action = got:requested
+
+$ orca orchestration inbox --limit 1 --full --json     # the delivered wake
+SUBJECT: CI check workflow_run.conclusion: failure workflow_run.status: completed
+BODY:
+workflow_run.conclusion: failure
+workflow_run.status: completed
+
+body:
+{"action":"completed", … }
+```
+
+`hook test <name> --json '{…}'` renders that same subject and body **without sending**; add
+`--send` to wake for real. A dry run that woke a bot would make `test` the most dangerous
+command in the uck.
 
 ## Secrets and credentials (rules learned the expensive way, 2026-12-08)
 

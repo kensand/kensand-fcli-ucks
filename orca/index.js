@@ -20,6 +20,7 @@
 //   f orca connectors [--offer <svc>]
 //   f orca ps [--since <age>]       worktrees + open agents
 //   f orca automations <verb>       ls|show|create|edit|remove|run|runs|cancel-run|watch-pr|trigger-options
+//   f orca hook <verb>              local webhook receiver -> wakes a bot (hook.mjs)
 //   f orca <anything else>          raw passthrough to the orca CLI (stdio inherit)
 //
 // Output shape: reshaped ONLY from the CLI's own `--json`, never from prose. The
@@ -61,6 +62,8 @@ const USAGE =
   "                               worktrees: bot, branch, PR, agent state, age\n" +
   "  automations <verb> ...       ls|show|create|edit|remove|run|runs|cancel-run|\n" +
   "                               watch-pr|trigger-options (flags verbatim)\n" +
+  "  hook <verb> ...              local webhook receiver: POST /hook/<name> wakes a bot\n" +
+  "                               serve|add|rm|ls|test|install|uninstall|status\n" +
   "  <anything else> ...          raw passthrough to `" + BIN + " ...`, stdio inherit\n" +
   "\n" +
   "  --bot <name> picks the bot for item/work/chats; unset and not in a bot chat -> error\n" +
@@ -747,7 +750,7 @@ function cmdAutomations(a, tokens) {
 export function register(_ctx) {
   return {
     name: "orca",
-    desc: "Orca CLI, terse: bots/chats/items/work/workers/worktrees/automations + raw passthrough",
+    desc: "Orca CLI, terse: bots/chats/items/work/workers/worktrees/automations/hook receiver + raw passthrough",
     skills: [{ name: "f-orca", path: path.join(here, "SKILL.md") }],
     run: async (rawArgv, args) => {
       // f calls `uck.run(rest, uck.argv?.(rest) ?? { _: rest }, ctx)`. This uck
@@ -805,6 +808,16 @@ export function register(_ctx) {
         case "automation":
         case "automations":
           return cmdAutomations(a, rest);
+        case "hook": {
+          // hook.mjs holds the receiver: it needs an event loop (index.js is
+          // one-shot and spawnSync-based), so the wake call there is async spawn.
+          // It returns a status instead of calling process.exit so `serve` can
+          // install signal handlers and the tests can drive it in-process.
+          const { runHook } = await import("./hook.mjs");
+          const code = await runHook(rest);
+          if (code) process.exit(code);
+          return;
+        }
         default:
           // Raw passthrough: the whole argv, unchanged. This is what makes
           // `f orca artifacts ls` reach `orca artifacts ls`.
