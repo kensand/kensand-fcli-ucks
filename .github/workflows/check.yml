@@ -196,10 +196,21 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
-          cat /tmp/tests.txt
+          # The verdict is written BEFORE anything can abort, and `|| rc=$?` is what makes
+          # that true. This block runs under `bash -e {0}`, so a non-zero `node` used to end
+          # the script ON THAT LINE: `rc=$?`, `echo "$rc" > /tmp/tests.rc` and `exit "$rc"`
+          # were never reached, and step 'the test step proved something' — which exists to
+          # run even when step 7 is red — could then only report `recorded no exit status — it
+          # never finished`. That sentence is about a step that was killed; here it was the
+          # recorder that died of its own success, so the gate mislabelled a completed red run
+          # as a run that never ended, and could not name the failing suite. Measured on
+          # e4311bbb3: every main run since the Dec 19 green printed exactly that sentence, so
+          # the collection assertion below has not executed on main since it shipped. Order is
+          # the whole fix: record, then echo, then exit.
+          rc=0
+          node test/run-all.mjs > /tmp/tests.txt 2>&1 || rc=$?
           echo "$rc" > /tmp/tests.rc
+          cat /tmp/tests.txt
           echo "---- root runner exit status: $rc"
           exit "$rc"
 
@@ -259,7 +270,11 @@ jobs:
           ntests=$(sed -n 's/.*NO-TESTS=\([0-9]\+\).*/\1/p' /tmp/tests.txt | head -1); ntests=${ntests:-0}
           case "$ntests" in (*[!0-9]* | "") echo "the tally did not yield a NO-TESTS count: '$ntests'"; exit 1;; esac
           case "$considered" in (*[!0-9]* | "") echo "the denominator is not a number: '$considered'"; exit 1;; esac
-          baseline=7
+          # 8, measured 2026-12-24 at e4311bbb3 (blender ddg doctor grafana grocy kitchenowl
+          # kuma pi-models). Raised from 7 because merge-cov gained test/ in fab42f7, which
+          # moved NO-TESTS 7 -> 8 legitimately: a uck gaining tests is not the regression this
+          # floor guards. The last run that executed this assertion said `7 ... (baseline 7)`.
+          baseline=8
           echo "collection: $ran of $considered suites ran; $ntests with no test/ directory (baseline $baseline)"
           test "$ntests" -le "$baseline" || { echo "collection regressed: $ntests uck(s) have no test/ directory, baseline $baseline (of $considered considered). A suite that stops existing is not a green run — restore the tests, or lower this baseline in the same commit that removes them"; exit 1; }
           test "$ran" -ge 1 || { echo "zero suites ran: the test step is vacuous"; exit 1; }
