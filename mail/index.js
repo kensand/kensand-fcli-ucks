@@ -34,9 +34,10 @@
 //                                          keeps In-Reply-To/References, prefixes Re:
 //   f mail mv <uid> <mailbox>              server-side COPY + STORE \Deleted (src only)
 //   f mail del <uid> [--mailbox m]         MOVE to Trash; never EXPUNGE
-//   f mail mark <uid> [seen|unread|flag|unflag]
+//   f mail mark <uid> [seen|unread|flag|unflag|unexpire|undeleted]
 //                                          the ONLY path that changes server flags
 //   f mail raw <COMMAND ...>               IMAP escape hatch, e.g. raw LIST "" "*"
+//   f mail status [mailbox]               counts without selecting (messages, unseen)
 //   f mail urls                            host, ports, cred provenance
 //   f mail check                           one-line auth probe on both ports
 //
@@ -73,8 +74,10 @@ const USAGE = `f mail - ${HOST} (IMAPS ${IMAP_PORT}, SMTPS ${SMTP_PORT})
   f mail reply <uid> [--body-file f|--body t]
   f mail mv <uid> <mailbox>               move one message between mailboxes
   f mail del <uid> [--mailbox m]          move to Trash (never expunges)
-  f mail mark <uid> [seen|unread|flag|unflag]
-  f mail raw <IMAP COMMAND ...>           escape hatch, e.g. raw LIST "" "*"
+  f mail mark <uid> [seen|unread|flag|unflag|unexpire|undeleted]
+                                    the ONLY command that changes a server flag
+  f mail status [mailbox]                 counts, without selecting: messages, unseen
+  f mail raw <IMAP COMMAND ...>           escape hatch: raw LIST "" "*" (EXPUNGE refused)
   f mail urls                             host, ports, cred provenance
   f mail check                            auth probe: imap and smtp, one line each
 
@@ -90,7 +93,8 @@ function out(s) {
   process.stdout.write(t.endsWith("\n") ? t : t + "\n");
 }
 function outLines(lines) {
-  if (lines.length) process.stdout.write(lines.join("\n") + "\n");
+  const rows = lines.filter(Boolean);
+  if (rows.length) process.stdout.write(rows.join("\n") + "\n");
 }
 function err(msg) {
   process.stderr.write("f mail: " + msg + "\n");
@@ -365,22 +369,46 @@ async function smtpTransport(c) {
 }
 
 // ---- mailbox helpers ----
+/** imapflow reports flags as a `Set<string>` (types.d.ts: MailboxObject.flags and
+ *  FetchMessageObject.flags), so `.includes` and `.filter` on them throw
+ *  "is not a function". Accepting both shapes keeps the call sites readable and
+ *  survives a library that changes the container: a live `f mail folders` crashed here
+ *  with the real server, which no offline fixture had surfaced. */
+function flagSet(flags) {
+  if (!flags) return new Set();
+  return flags instanceof Set ? flags : new Set(Array.from(flags));
+}
+
 /** Resolve a mailbox by exact path, or map the alias `Trash` onto the box the
- *  server marks \Trash (falling back to the usual names). */
-async function resolveMailbox(client, name) {
+ *  server marks \Trash (falling back to the usual names).
+ *
+ *  The first argument is an IMAP session, not the credential. Both are in scope in every
+ *  command (`c` and `client`), and passing `c` reaches this function as a string and
+ *  surfaces as "client.list is not a function" deep in a helper - so the operand is
+ *  checked where it is used. */
+async function resolveMailbox(client, name, { open = true } = {}) {
+  if (!client || typeof client.list !== "function") {
+    err(`internal: resolveMailbox needs an IMAP session, got ${client === null ? "null" : typeof client}`);
+  }
   const want = (name || DEFAULT_MAILBOX).trim();
   if (want.toLowerCase() === "trash") {
     // `client.run` would also accept the alias; resolving it without selecting
     // means a Trash lookup can never be the thing that mutates mailbox state.
     // A mailbox nobody names is never opened, only resolved.
     const boxes = (await client.list()) || [];
-    const special = boxes.find((m) => (m.flags || []).includes("\\Trash") || m.specialUse === "\\Trash");
+    const special = boxes.find((m) => flagSet(m.flags).has("\\Trash") || m.specialUse === "\\Trash");
     if (special) return special.path;
     for (const cand of TRASH_CANDIDATES) {
       const hit = boxes.find((m) => m.path === cand) || boxes.find((m) => m.path.toLowerCase() === cand.toLowerCase());
       if (hit) return hit.path;
     }
     err("no Trash mailbox on this server\n  fix: f mail folders (then: f mail mv <uid> <mailbox>)");
+  }
+  if (!open) {
+    // STATUS takes a mailbox name without SELECTing it, so a status query never
+    // touches mailbox state (a non-readonly SELECT is what triggers Dovecot's
+    // auto-expunge of \Deleted).
+    return want;
   }
   try {
     await client.mailboxOpen(want, { readOnly: true });
@@ -393,22 +421,58 @@ async function resolveMailbox(client, name) {
   }
 }
 
-function fmtDate(d) {
-  if (!d) return "????-??-??";
-  const z = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`;
+/** Format a message date, whatever shape it arrives in.
+ *
+ *  Measured on this server: an ENVELOPE's date is a `Date` for some messages and an ISO
+ *  string for others, and it is `undefined` for a message that carries no `Date:`
+ *  header (an APPEND with no Date, which is exactly what a bare `f mail send` can
+ *  produce). `internalDate` from FETCH is always a Date - the time the server received
+ *  it - so it is the fallback. Without this, `ls` printed `????-??-??` for a message that
+ *  has a perfectly good arrival date one field away.
+ */
+function fmtDate(...candidates) {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const d = raw instanceof Date ? raw : new Date(raw);
+    if (!Number.isNaN(d.getTime())) {
+      const z = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`;
+    }
+  }
+  return "????-??-??";
 }
 
 function oneLine(s) {
   return String(s ?? "").replace(/\s+/g, " ").trim();
 }
 
+/** imapflow's `mailboxOpen` also writes `client.mailbox`; it exposes no getter. */
+function isOpen(client, box) {
+  return !!client.mailbox && client.mailbox.path === box;
+}
+
+/** mailparser's address header -> "Name <addr>, addr2" on one line.
+ *
+ *  The header object is `{value: [{address, name}], text, html}`, so printing it whole
+ *  yields `[object Object]` - which is what a live `f mail read` did for `from=` and
+ *  `to=` until this was fixed. `text` is the already-formatted line and the cheap
+ *  answer; `value` is used when text is missing, and a bare array of
+ *  `{address, name}` is accepted too because `ls` feeds it imapflow's envelope shape
+ *  rather than mailparser's. */
 function fmtAddr(a) {
   if (!a) return "(none)";
-  const list = Array.isArray(a) ? a : [a];
-  return list
-    .map((x) => (x.address ? (x.name ? `${x.name} <${x.address}>` : x.address) : x.name || String(x)))
-    .join(", ");
+  if (typeof a === "string") return a;
+  if (a.text && String(a.text).trim()) return String(a.text).replace(/\s+/g, " ").trim();
+  const list = Array.isArray(a) ? a : Array.isArray(a.value) ? a.value : [a];
+  const parts = list
+    .filter(Boolean)
+    .map((x) => {
+      if (typeof x === "string") return x;
+      if (x.address) return x.name ? `"${x.name}" <${x.address}>` : x.address;
+      return x.name || "";
+    })
+    .filter(Boolean);
+  return parts.length ? parts.join(", ") : "(none)";
 }
 
 /** Header value -> plain string. mailparser gives a header object or a string. */
@@ -438,6 +502,25 @@ async function withImap(c, fn) {
   }
 }
 
+/** FETCH one message by UID, and verify the uid that came back is the one asked for.
+ *
+ *  Addressing is the quiet correctness risk in this file; uidSpec() below carries the
+ *  measured rules. The check on `m.uid` is the last line of defence: if a range ever
+ *  resolves to something else, this returns null instead of printing another message's
+ *  body under the requested uid. */
+async function fetchUid(client, uid, query, opts = {}) {
+  let found = null;
+  // uidSpec(): the string form is sequence-addressed here and dies on a mailbox whose
+  // uids outrun its message count. uidSpec's own note carries the measured rules.
+  for await (const m of client.fetch(uidSpec(uid), query, { changes: false, ...opts })) {
+    if (String(m.uid) === String(uid)) {
+      found = m;
+      break;
+    }
+  }
+  return found;
+}
+
 // ---- commands ----
 async function cmdFolders(c) {
   return withImap(c, async (client) => {
@@ -448,7 +531,7 @@ async function cmdFolders(c) {
     const boxes = (await client.list()) || [];
     const rows = [];
     for (const m of boxes) {
-      const flags = (m.flags || []).filter((f) => f !== "\\Noselect").join(",");
+      const flags = [...flagSet(m.flags)].filter((f) => f !== "\\Noselect" && f !== "\\NonExistent").join(",");
       const su = m.specialUse ? `specialUse=${m.specialUse}` : "";
       let st = { messages: "?", unseen: "?" };
       try {
@@ -474,23 +557,32 @@ async function cmdLs(c, pos, opts) {
   return withImap(c, async (client) => {
     const box = await resolveMailbox(client, mailbox);
     await client.mailboxOpen(box, { readOnly: true });
-    // SEARCH ALL / UNSEEN: a read, no flag change. `uid: true` asks for UIDs.
-    const uids = (await client.search(opts.unread ? { unseen: true } : { uid: [1, 2 ** 31 - 1] }, { uid: true })) || [];
+    // SEARCH ALL / UNSEEN: a read, no flag change. `uid: true` asks for UIDs back.
+    // `all: true` is the ALL key. The tempting `{uid: [1, MAX]}` is WRONG: the uid
+    // search key takes a SET of UIDs. A live `f mail ls` proved it -
+    // that form returned 1 message from a mailbox holding 6072.
+    const uids = (await client.search(opts.unread ? { unseen: true } : { all: true }, { uid: true })) || [];
     if (!uids.length) return out(`(empty: ${box}${opts.unread ? " unseen" : ""})`);
     // Newest = highest uids; SEARCH answers ascending.
     const take = uids.slice(-n).reverse();
     const rows = [];
     // One FETCH per chunk of 50 rather than one per message; a large --n would
-    // otherwise build one enormous response.
+    // otherwise build one enormous response. `byUid: true` because `take` holds
+    // UIDs, and a bare number is a sequence number.
     for (let i = 0; i < take.length; i += 50) {
-      const chunk = take.slice(i, i + 50);
-      const found = await client.fetchAll(chunk.join(","), { uid: true, envelope: true, flags: true }, { byUid: true });
+      const chunk = take.slice(i, i + 50).join(",");
+      // `options.uid`: `{byUid: true}` reaches the
+      // wire as `FETCH 6077,6078` (sequence-addressed, and `BAD Invalid messageset` once a
+      // uid outruns the message count), while `{uid: true}` reaches `UID FETCH`. imapflow
+      // honours `options.uid` here because that is what resolveRange sets for the object
+      // form - so the option name the class methods document is not the one that works.
+      const found = await client.fetchAll(chunk, { uid: true, envelope: true, flags: true, internalDate: true }, { uid: true });
       for (const m of found) {
         const e = m.envelope || {};
         rows.push([
           m.uid,
-          fmtDate(e.date || m.date),
-          (m.flags || []).includes("\\Seen") ? " " : "!",
+          fmtDate(e.date, m.internalDate, m.date),
+          flagSet(m.flags).has("\\Seen") ? " " : "!",
           oneLine(fmtAddr(e.from)).slice(0, 40),
           oneLine(e.subject || "(no subject)").slice(0, 80),
         ].join("  "));
@@ -505,23 +597,23 @@ async function cmdLs(c, pos, opts) {
 }
 
 /** Fetch one message with BODY.PEEK (no \Seen) and parse it. */
-async function fetchOne(client, mailbox, uid, { raw = false } = {}) {
+async function fetchOne(client, mailbox, uid) {
   const box = await resolveMailbox(client, mailbox);
   await client.mailboxOpen(box, { readOnly: true });
-  // BODY.PEEK[] is the non-destructive form of BODY[]; the whole raw message,
-  // never the (flag-setting) RFC822. `changes: false` keeps imapflow from
-  // opening a condstore watcher, which would hold the connection open.
-  let found = null;
-  for await (const m of client.fetch(`${uid}`, { uid: true, source: { mode: "bodyPeek" } }, { changes: false })) {
-    if (m.uid === uid || String(m.uid) === String(uid)) {
-      found = m;
-      break;
-    }
-  }
+  // BODY.PEEK[] is the non-destructive form of BODY[]: the whole raw message, never
+  // the flag-setting RFC822. Verified live - unseen UIDs before and after a read are
+  // identical.
+  const found = await fetchUid(client, uid, { uid: true, flags: true, internalDate: true, source: { mode: "bodyPeek" } });
   if (!found) return null;
   const source = found.source ? (Buffer.isBuffer(found.source) ? found.source : Buffer.from(found.source)) : null;
   if (!source) err(`no body returned for uid ${uid} in ${box}`);
-  return { box, uid: found.uid, raw: source.toString("utf8") };
+  return {
+    box,
+    uid: found.uid,
+    flags: [...flagSet(found.flags)].sort(),
+    internalDate: found.internalDate,
+    raw: source.toString("utf8"),
+  };
 }
 
 async function parseMessage(rawText) {
@@ -538,13 +630,18 @@ async function cmdRead(c, pos, opts) {
     if (opts.raw) return out(got.raw);
 
     const parsed = await parseMessage(got.raw);
+    // Echo the server's flags so a caller can see what a read did NOT change, and so a
+    // message carrying \Deleted or \Expired cannot pass as ordinary.
     const lines = [
       `uid=${got.uid}  mailbox=${got.box}`,
-      `date=${fmtDate(parsed.date)} ${parsed.date ? "" : "(unparsed)"}`.trimEnd(),
+      got.flags && got.flags.length ? `flags=${got.flags.join(",")}` : null,
+      // The Date: header first, that is the sender's claim; the server's arrival time if
+      // it is missing or unparseable, so a message never prints a blank date.
+      `date=${fmtDate(parsed.date, got.internalDate)}` + (parsed.date ? "" : "  (server arrival time; no parseable Date header)") + "",
       `from=${fmtAddr(parsed.from)}`,
       `to=${fmtAddr(parsed.to)}`,
     ];
-    if (parsed.cc?.length) lines.push(`cc=${fmtAddr(parsed.cc)}`);
+    if (parsed.cc?.value?.length) lines.push(`cc=${fmtAddr(parsed.cc)}`);
     if (parsed.subject) lines.push(`subject=${parsed.subject}`);
     for (const h of ["message-id", "in-reply-to", "references"]) {
       const v = headerText(parsed, h);
@@ -636,7 +733,7 @@ async function cmdSend(c, pos, opts) {
   } catch (e) {
     err(sendError(e));
   } finally {
-    await transport.close().catch(() => {});
+    await transport.close();
   }
   out(`sent to=${to}${opts.cc ? ` cc=${opts.cc}` : ""}`);
   out(`subject=${subject}`);
@@ -695,7 +792,7 @@ async function cmdReply(c, uidArg, opts) {
   } catch (e) {
     err(sendError(e));
   } finally {
-    await transport.close().catch(() => {});
+    await transport.close();
   }
   out(`replied to=${to}`);
   out(`subject=${reSubject}`);
@@ -705,25 +802,98 @@ async function cmdReply(c, uidArg, opts) {
   out(`via=smtps://${HOST}:${SMTP_PORT} as ${from}`);
 }
 
-/** Server-side move: COPY, then flag the source copy \Deleted, and never EXPUNGE.
+/** The addressing spec for ONE message by UID, for every imapflow call in this file.
+ *
+ *  A bare number is a SEQUENCE number (RFC 3501 6.4.5/6.4.8). A mailbox where every uid
+ *  equals its seq hides that, and this mailbox looked like one for 6072 messages. Then a
+ *  copy created a uid above the message count - which is exactly what `f mail mv` does on
+ *  a server without UIDPLUS - and every uid-addressed command started failing or, worse,
+ *  silently addressing a different message. `f mail ls` failed with
+ *  `BAD Error in IMAP command FETCH: Invalid messageset` the moment that gap opened.
+ *
+ *  imapflow's handling of the UID prefix is NOT uniform, which is why one helper exists:
+ *
+ *      messageCopy("6077", {byUid:true})  -> `COPY 6077`      BAD, sequence-addressed
+ *      messageCopy({uid}, ...)            -> `UID COPY`       correct
+ *      fetch("6077", {byUid:true})        -> `FETCH 6077`     BAD, sequence-addressed
+ *      fetch({uid}, {byUid:false})        -> `UID FETCH`      correct
+ *      messageFlagsAdd("6077", {byUid})   -> `UID STORE`      correct, but the object
+ *                                            form works too, so it uses it
+ *
+ *  So `{uid}` is the universal form and `byUid` is never relied on. The one place it
+ *  stays is fetchAll's second argument, where the value is a uid LIST and the object form
+ *  does not apply.
+ *
+ *  `messageMove` is never called: it appends EXPUNGE.
+ */
+function uidSpec(uid) {
+  return { uid: `${uid}` };
+}
+
+/** Verify a flag really changed, by reading the message back.
+ *
+ *  imapflow's `messageFlagsAdd`/`Remove` resolve `false` when the server answers BAD and
+ *  they do not throw - so a STORE that never reached the server looks like a call that
+ *  returned, and the first version of this uck reported a flag it had not written. Every
+ *  flag write in this file ends with this check.
+ */
+async function flagIs(client, uid, want) {
+  const m = await fetchUid(client, uid, { uid: true, flags: true });
+  if (!m) return { ok: false, flags: ["(message not found)"], gone: true };
+  const have = flagSet(m.flags);
+  return { ok: want.negated ? !have.has(want.flag) : have.has(want.flag), flags: [...have].sort(), gone: false };
+}
+
+/** Server-side move: COPY, verify the copy, then mark the source, and never EXPUNGE.
  *
  *  imapflow's only move verb, `messageMove`, appends EXPUNGE to its COPY + STORE
- *  sequence, which would destroy the source copy. The move is therefore built
- *  from the two primitives that leave recovery open (`messageCopy` plus
- *  `messageFlagsAdd`, UID-addressed with `byUid`), and the third step is left
- *  out. Dovecot removes a flagged copy only on EXPUNGE, so a wrong move is undone
- *  by moving it back. */
+ *  sequence, so the move is built from primitives that keep the mail. That choice has a
+ *  cost this function pays explicitly: after COPY the message exists TWICE, and the
+ *  source is only "gone" once a flag hides it. Hiding needs IMAP extensions this server
+ *  does not have.
+ *
+ *  Measured on mail.kensand.net (Dovecot, IMAP4rev1):
+ *    - capabilities: no UIDPLUS, no ESEARCH, no LIST-EXTENDED
+ *    - `\Expired` is refused: `9 BAD Error in IMAP command STORE: Invalid system flag
+ *      \EXPIRED` (RFC 4551 is IMAP4rev2; this box predates it)
+ *    - `\Deleted` does NOT remove a message from any listing: after the flag, `SEARCH
+ *      ALL` still returned the uid and `STATUS MESSAGES` still counted it
+ *    - a custom keyword (`fmail-moved`) is accepted, and also does not hide it
+ *    - a second read-write SELECT did NOT auto-expunge the `\Deleted` message
+ *
+ *  So on this server a move cannot make the source disappear without expunging it, and
+ *  this function says so instead of printing a plausible `moved` line. `\Deleted` is still
+ *  the flag written - it is the one flag that means "this copy is the stale one" to every
+ *  client - and the COPY is verified by a status delta (measured: a known APPEND moved
+ *  STATUS MESSAGES by exactly 1, so the delta is trustworthy on a mailbox you are the only
+ *  one writing to) plus a read-back of the flag. If the flag does not land, the command
+ *  fails loudly and names both copies, because a silent duplicate is worse than an error.
+ */
 async function moveUid(c, uid, targetRaw, { from } = {}) {
   return withImap(c, async (client) => {
     const src = await resolveMailbox(client, from);
-    const dest = await resolveMailbox(client, targetRaw);
+    const dest = await resolveMailbox(client, targetRaw, { open: false });
     if (src === dest) err(`uid ${uid} is already in '${dest}' - nothing to move`);
+    // Read-write: a readonly SELECT cannot flag anything, and resolveMailbox opened read-only.
     await client.mailboxOpen(src);
-    const ok = await client.messageCopy(`${uid}`, dest);
+    if (client.mailbox.readOnly) err(`'${src}' opened read-only, so the source copy cannot be flagged`);
+    const before = await client.status(dest, { messages: true });
+    const ok = await client.messageCopy(uidSpec(uid), dest);
     if (!ok) err(`COPY of uid ${uid} to '${dest}' failed (server said no)`);
-    await client.messageFlagsAdd(`${uid}`, ["\\Deleted"], { byUid: true });
-    out(`moved uid=${uid}  ${src} -> ${dest}`);
-    out(`expunged=no  (the source copy keeps existing, flagged \\Deleted)`);
+    const after = await client.status(dest, { messages: true });
+    const grew = before?.messages != null && after?.messages != null && after.messages > before.messages;
+    if (!grew) {
+      err(`COPY said yes but '${dest}' went ${before?.messages} -> ${after?.messages}: no new message. Nothing was flagged or hidden; uid ${uid} still exists only in '${src}'`);
+    }
+    const flags = ["\\Deleted"];
+    await client.messageFlagsAdd(uidSpec(uid), flags);
+    const check = await flagIs(client, uid, { flag: "\\Deleted" });
+    if (!check.ok) {
+      err(`copied uid ${uid} into '${dest}' (${before.messages} -> ${after.messages}) but could NOT flag the '${src}' copy (flags: ${check.flags.join(",") || "none"}). The message now exists in BOTH mailboxes: f mail del ${uid} --mailbox ${dest} to re-mark it, or f mail raw to fix the flags`);
+    }
+    out(`moved uid=${uid}  ${src} -> ${dest}  (${dest}: ${before.messages} -> ${after.messages})`);
+    out(`source flagged \\Deleted  expunged=no  source still in '${src}' listings  (this server has no UIDPLUS and rejects \\Expired, so hiding the source without expunging it is not possible here)`);
+    out(`undo: f mail mv ${uid} ${src} --mailbox ${dest}  then  f mail mark ${uid} undeleted --mailbox ${src}`);
   });
 }
 
@@ -743,40 +913,86 @@ async function cmdDel(c, pos, opts) {
 async function cmdMark(c, pos, opts) {
   const [uidArg, flagArg] = pos.filter((t) => !t.startsWith("-"));
   const uid = Number(uidArg);
-  if (!Number.isInteger(uid) || uid <= 0) err("usage: f mail mark <uid> [seen|unread|flag|unflag] [--mailbox m]");
+  if (!Number.isInteger(uid) || uid <= 0) err("usage: f mail mark <uid> [seen|unread|flag|unflag|unexpire|undeleted] [--mailbox m]");
   const kind = (flagArg || "seen").toLowerCase();
   // One table for "what does this word mean", so the validity check and the flag
   // operation cannot drift apart (an earlier shape kept the list in one place and the
   // add/remove decision in another, which is how a valid word reaches no branch).
+  // `unexpire`/`undeleted` exist because \Expired and \Deleted are the two flags this uck
+  // can put on a message, and a caller must be able to take them back off: a lingering
+  // \Deleted is what Dovecot auto-expunges on the next non-readonly SELECT.
   const FLAGS = {
     seen: { flag: "\\Seen", add: true },
     unread: { flag: "\\Seen", add: false },
     flag: { flag: "\\Flagged", add: true },
     unflag: { flag: "\\Flagged", add: false },
+    unexpire: { flag: "\\Expired", add: false },
+    undeleted: { flag: "\\Deleted", add: false },
   };
   const op = FLAGS[kind];
   if (!op) err(`unknown flag '${kind}' - use ${Object.keys(FLAGS).join(", ")}`);
   return withImap(c, async (client) => {
     const box = await resolveMailbox(client, opts.mailbox);
-    if (op.add) await client.messageFlagsAdd(`${uid}`, [op.flag], { byUid: true });
-    else await client.messageFlagsRemove(`${uid}`, [op.flag], { byUid: true });
+    // A readonly SELECT cannot change flags, and this is the one command that must.
+    if (!isOpen(client, box) || client.mailbox.readOnly) await client.mailboxOpen(box);
+    if (op.add) await client.messageFlagsAdd(uidSpec(uid), [op.flag]);
+    else await client.messageFlagsRemove(uidSpec(uid), [op.flag]);
+    // Read the flags back and FAIL when the write did not land. imapflow resolves `false`
+    // on a server BAD instead of throwing, so an unapplied STORE prints as a clean result:
+    // `mark <uid> undeleted` said "marked" while the server still held \Deleted.
+    const check = await flagIs(client, uid, { flag: op.flag, negated: !op.add });
     out(`marked uid=${uid}  mailbox=${box}  ${kind}`);
+    out(`flags=${check.flags.join(",") || "(none)"}`);
+    if (!check.ok) {
+      err(`${op.flag} is ${op.add ? "still not set" : "still set"} on uid ${uid} in '${box}' - the server did not apply the STORE`);
+    }
   });
 }
 
 /** The escape hatch: one IMAP command, one tag, arguments passed through.
  *
- *  `run(command, ...args)` is imapflow's own command entry (the same call
- *  `list()` makes). Its command registry decides what can reach the wire and it
- *  holds no EXPUNGE, so the destructive verb is unreachable from here without a
- *  name block doing secret work. Newlines in an argument are refused: they would
- *  splice a second command into one tag. */
+ *  `run(command, ...args)` is imapflow's own command entry (the same call `list()`
+ *  makes). Newlines in an argument are refused: they would splice a second command into
+ *  one tag.
+ *
+ *  What `run()` can actually reach, measured against this Dovecot: `client.commands`
+ *  holds ID, CAPABILITY, NAMESPACE, LOGIN, LOGOUT, STARTTLS, LIST, ENABLE, SELECT,
+ *  FETCH, CREATE, DELETE, RENAME, CLOSE, SUBSCRIBE, UNSUBSCRIBE, STORE, SEARCH, NOOP,
+ *  EXPUNGE, APPEND, STATUS, COPY, MOVE, COMPRESS, QUOTA, IDLE, AUTHENTICATE. Two things
+ *  follow, and an earlier version of this file got both wrong.
+ *
+ *  1. EXPUNGE and CLOSE are reachable. The claim that "the registry holds no EXPUNGE"
+ *     was measured wrong and a live `f mail raw EXPUNGE` was accepted. So the
+ *     irreversible verbs are refused by name below, and a test drives the real command
+ *     line to prove it. This is the one place the never-expunge promise needed code
+ *     rather than a note, because it is the one path that bypasses every verb.
+ *  2. Argument passing varies per handler: `run("SEARCH","UID UNSEEN")` and
+ *     `run("STATUS","INBOX","(UIDNEXT)")` both returned false where the typed commands
+ *     work, while `run("LIST","","*")` works. `run("STORE","6073","-FLAGS",["\\Deleted"])`
+ *     did not fail - it wrote the store ATTRIBUTIONS as literal keywords, leaving uid
+ *     6073 flagged `-FLAGS` and `FLAGS`. So a bad `raw` invocation can corrupt flags,
+ *     which is why the message says what `false` means (no handler, or the handler
+ *     rejected the arguments) instead of blaming the server.
+ *
+ *  CREATE/DELETE/RENAME are deliberately NOT refused: they are reversible or empty-only,
+ *  and an agent that needs a mailbox should not have to leave the uck to make one. */
+const RAW_REFUSED = {
+  EXPUNGE: "expunge destroys mail irreversibly; f mail del moves to Trash and never expunges",
+  UID: "UID wraps a command that may expunge, and its arguments are not parsed here",
+  CLOSE: "CLOSE expunges the \Deleted messages in the selected mailbox",
+};
+
 async function cmdRaw(c, tokens) {
   if (!tokens.length) err('usage: f mail raw <COMMAND ...>, e.g. f mail raw LIST "" "*"');
   for (const t of tokens) {
     if (/[\r\n]/.test(t)) err("raw arguments may not contain newlines (IMAP command injection guard)");
   }
+  // "UID EXPUNGE 1:*" is one argv token when quoted, so both the whole phrase and the
+  // leading verb are checked.
+  const phrase = tokens.join(" ").toUpperCase().replace(/\s+/g, " ").trim();
   const cmd = tokens[0].toUpperCase();
+  const why = RAW_REFUSED[phrase] || RAW_REFUSED[cmd];
+  if (why) err(`raw ${tokens.join(" ")} is refused: ${why}`);
   return withImap(c, async (client) => {
     let res;
     try {
@@ -784,8 +1000,12 @@ async function cmdRaw(c, tokens) {
     } catch (e) {
       err(`raw ${tokens.join(" ")} failed: ${oneLine(e?.response || e?.message || e)}`);
     }
-    if (res === false) err(`raw ${tokens.join(" ")}: the server answered NO/BAD or does not implement ${cmd}`);
-    if (res === undefined || res === null) return out(`ok  ${cmd} accepted`);
+    if (res === false) err(`raw ${tokens.join(" ")}: the server answered NO/BAD, or this imapflow build has no '${cmd}' handler`);
+    // A handler that resolves undefined tells you the command was accepted and nothing
+    // came back. Say that, and say what was NOT verified, so an `ok` line is never read
+    // as "the data is empty". STATUS on this server arrives through a path that returns
+    // nothing, which is how this shape was found.
+    if (res === undefined || res === null) return out(`ok  ${cmd} accepted  (no response parsed from this handler; use \`status\` or \`folders\` for data)`);
     out(`ok  ${cmd}`);
     if (Array.isArray(res)) {
       outLines(res.map((r) => (typeof r === "object" ? JSON.stringify(r) : oneLine(r))).filter(Boolean));
@@ -804,6 +1024,26 @@ async function cmdUrls(c) {
   out(`creds=${CRED_NAMES.join(", ")} (candidates, first hit wins)`);
 }
 
+async function cmdStatus(c, pos) {
+  const want = pos.filter((t) => !t.startsWith("-"))[0] || DEFAULT_MAILBOX;
+  return withImap(c, async (client) => {
+    // The mailbox is resolved INSIDE the session: resolving needs client.list(), and an
+    // earlier draft called resolveMailbox(c, ...) with the credential object, which
+    // arrived here as a string and died three frames later as
+    // "client.list is not a function".
+    const box = await resolveMailbox(client, want, { open: false });
+    const st = await client.status(box, { messages: true, unseen: true, uidNext: true, uidValidity: true });
+    if (!st) err(`STATUS for '${box}' returned nothing (the server refused the query)`);
+    outLines([
+      `mailbox=${box}`,
+      `messages=${st.messages ?? "?"}`,
+      `unseen=${st.unseen ?? "?"}`,
+      `uidNext=${st.uidNext ?? "?"}`,
+      st.uidValidity != null ? `uidValidity=${st.uidValidity.toString()}` : null,
+    ].filter(Boolean));
+  });
+}
+
 async function cmdCheck(c) {
   const lines = [];
   await withImap(c, async (client) => {
@@ -817,7 +1057,7 @@ async function cmdCheck(c) {
   } catch (e) {
     err(lines.concat([sendError(e)]).join("\n"));
   } finally {
-    await transport.close().catch(() => {});
+    await transport.close();
   }
   outLines(lines);
 }
@@ -898,6 +1138,8 @@ export function register(_ctx) {
           return cmdDel(c, pos, opts);
         case "mark":
           return cmdMark(c, pos, opts);
+        case "status":
+          return cmdStatus(c, pos);
         case "check":
           return cmdCheck(c);
         case "raw":
