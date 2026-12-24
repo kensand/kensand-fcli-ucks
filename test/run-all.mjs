@@ -25,6 +25,7 @@
 // non-zero.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -108,13 +109,27 @@ function runUck(uck, runner) {
       selfSkipped: true,
     };
   }
+  // A FILE, not a pipe. This is not cosmetic and it is not a style preference: with `pipe`, node holds
+  // the child's stdout in userspace until the child exits, so a run that takes 76 s delivers its first
+  // byte to whoever is reading at second 76. Measured — three trials, `node x.mjs > file`, probed at
+  // 1.5/3/4.5 s of a 6 s run: 0, 0, 0, then 5. The CI consequence is the whole of item 417: on the step
+  // that pipes here, the step log holds the script echo, one note, and `##[error]`, with no table, while
+  // the artifact node redirected to a file is complete (239527 bytes, run 51514112086).
+  //
+  // Redirecting the child's output to a file instead means the bytes are on disk as the child writes
+  // them. The step's stdout stays quiet while suites run, which is what the redirect already did, and
+  // that is the remaining unknown; the progress line below is what answers it.
+  const outFile = path.join(os.tmpdir(), `fcli-suite-${uck}-${process.pid}.txt`);
+  const fd = fs.openSync(outFile, "w");
   const r = spawnSync(process.execPath, [runner], {
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", fd, fd],
     cwd: ROOT,
     env: childEnv(uck),
     timeout: 900000,
   });
-  const out = (r.stdout?.toString() ?? "") + (r.stderr?.toString() ?? "");
+  fs.closeSync(fd);
+  const out = fs.readFileSync(outFile, "utf8");
+  fs.rmSync(outFile, { force: true });
   return { out, status: r.status, signal: r.signal };
 }
 
@@ -189,6 +204,79 @@ function verdictFrom(uck, res) {
   return { status: "PASS", note, summary };
 }
 
+/**
+ * One line per suite, on the runner's own stderr. No-op unless FCLI_PROGRESS_FILE asks for it, so an
+ * ordinary `node test/run-all.mjs` on a laptop behaves exactly as it always has and the CI step opts in.
+ * Written synchronously to a file the step can also tail, so a line exists on disk the moment the suite
+ * starts, independent of whatever happens to stdout.
+ */
+function progress(line) {
+  const where = process.env.FCLI_PROGRESS_FILE;
+  if (!where) return;
+  try {
+    const fd = fs.openSync(where, "a");
+    fs.writeSync(fd, `${new Date().toISOString()} ${line}\n`);
+    fs.closeSync(fd);
+  } catch {
+    // Progress is the least important thing here; losing it must not change a verdict.
+  }
+}
+
+/**
+ * Where the verdict goes, and why it is a file rather than the step's exit status.
+ *
+ * FCLI_VERDICT_FILE is the caller's opt-in (CI sets it). Absent, this records nothing and the runner
+ * behaves exactly as it always has — `node test/run-all.mjs` on a laptop must not start writing to /tmp.
+ * A path that cannot be written is loud on stderr: a runner that computed a verdict and could not record
+ * it is precisely the silent-pass shape this file refuses elsewhere.
+ */
+function recordVerdict(code, note) {
+  const where = process.env.FCLI_VERDICT_FILE;
+  if (!where) return;
+  // 1. The file, first, because it is the record the next CI step grades and nothing else depends on it.
+  try {
+    const fd = fs.openSync(where, "w");
+    fs.writeSync(fd, String(code));
+    fs.closeSync(fd);
+  } catch (e) {
+    process.stderr.write(`root runner: computed exit ${code} but could not write ${where}: ${e.message}\n`);
+  }
+  // 2. The artifact's own last line LAST, and it is the LAST thing this process does, for a reason that
+  //    is now measured rather than assumed (run 51526527839): in bash the status of an `&&` chain is the
+  //    status of its LAST command, so any write this process makes after the marker — the verdict file,
+  //    or a pending stdout flush — can make a clean exit look failed to the step's `|| fallback`, which
+  //    then appends a SECOND, contradictory marker to the same artifact. Two runs of this file, two
+  //    markers, one green. Keeping the marker last leaves the chain's final status as the exit code the
+  //    CI step asked about and nothing else.
+  //
+  // Written to fd 1 rather than process.stdout because the CI step redirects the artifact there and this
+  // bypasses this process's own buffered stream — the buffering whose silence is the thing killing the
+  // step. The artifact is graded byte-for-byte by guards that match the summary, and one trailing line
+  // after the tally is what lets a reader tell a complete artifact from the corpse of a truncated run.
+  try {
+    fs.writeSync(1, `---- root runner exit status: ${code}${note ? ` (${note})` : ""}\n`);
+  } catch (e) {
+    process.stderr.write(`root runner: could not record the verdict marker: ${e.message}\n`);
+  }
+}
+
+// If something tears this process down mid-run, that fact is recorded before it goes. The exit code the
+// CI gate reads is written FIRST and synchronously, because a handler that dies before its own write is
+// the same silent hole as a shell that dies before `rc=$?`. 128 + signum is the shell convention, and
+// re-raising the default after the write keeps the process's own death indistinguishable from an
+// uncaught one — the artifact says which suite was in flight, which is the thing nobody could say in the
+// runs this exists to explain.
+function recordSignal(sig) {
+  recordVerdict(128 + (os.constants.signals[sig] ?? 0), `killed by ${sig} during the suite run`);
+  // Re-raise with the DEFAULT handler: the death the parent sees is the ordinary one, so nothing about
+  // how this process dies is special-cased by the fact that it noticed.
+  process.removeAllListeners(sig);
+  process.kill(process.pid, sig);
+}
+for (const sig of ["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"]) {
+  process.on(sig, () => recordSignal(sig));
+}
+
 function main() {
   // testableDirs, not discoverUcks: the root suite must appear in its own summary.
   // A summary that can omit the guards it lives beside is exactly the "which suites
@@ -218,6 +306,21 @@ function main() {
     }
 
     if (!wantQuiet) process.stdout.write(`\n━━━ ${uck} ${"━".repeat(Math.max(0, 56 - uck.length))}\n`);
+    // One line per suite, to a file, synchronously, BEFORE the spawn — so a line naming a suite means it
+    // was started, not that it survived. Not stdout: that stream is the artifact a later CI step grades
+    // byte-for-byte (test/missing-dep-contract.test.mjs asserts on the table), and interleaving progress
+    // into it is how a gate starts reading lines it never expected. Not stderr either, for the reason
+    // item 417 just taught: a redirected node process holds stderr in the same userspace buffer as
+    // stdout, so a progress line written there is invisible for the whole run — exactly the silence the
+    // step dies in. A file gets the byte at the moment it is written, and the step tails it.
+    // One line per suite, to a file, synchronously, BEFORE the spawn — so a line naming a suite means it
+    // was started, not that it survived. Not stdout: that stream is the artifact a later CI step grades
+    // byte-for-byte (test/missing-dep-contract.test.mjs asserts on the table), and interleaving progress
+    // into it is how a gate starts reading lines it never expected. Not stderr either, for the reason
+    // item 417 just taught: a redirected process holds stderr in the same userspace buffer as stdout, so
+    // a progress line written there is invisible until the process exits — exactly the silence the step
+    // dies in. A file gets the byte at the moment it is written.
+    progress(`suite ${uck} started`);
     const res = runUck(uck, runner);
     if (!wantQuiet) process.stdout.write(res.out);
     // A suite skipped by the harness itself must never be tallied PASS: it ran zero
@@ -285,7 +388,20 @@ function main() {
   // Being non-blocking is NOT the same as being quiet, and it is the non-blocking-but-
   // loud property that matters here: making it block would put it back in the exit code,
   // which is what made GitHub skip the vacuity guard that this whole PR exists to run.
-  process.exit(blockers ? 1 : 0);
+  const code = blockers ? 1 : 0;
+  // THE VERDICT IS RECORDED HERE, BY THE PROCESS THAT COMPUTED IT. A CI step's shell is not a reliable
+  // place for it: measured on GitHub Actions (run 51521843346), this runner completed and wrote its full
+  // 239527-byte artifact while the step's own shell never executed the statement after the one that
+  // spawned it. `rc=$?` in that shell is a record of an event nothing observed, and the step that grades
+  // it reads a missing file as "the run never finished" — which then lies about a run that finished.
+  //
+  // So the exit code and the artifact's own last line are written together, here, before exiting, and the
+  // marker on stderr is what lets the reading side tell a recorded verdict from a truncated artifact: a
+  // partial file has no marker, and a gate that cannot tell those apart is the thing this file exists to
+  // refuse. Both writes are `fs.writeSync` — synchronous, one fd, closed immediately — because a pending
+  // async write does not survive an exit.
+  recordVerdict(code);
+  process.exit(code);
 }
 
 main();

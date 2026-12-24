@@ -196,11 +196,18 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
+          # The runner records its own verdict (test/run-all.mjs, recordVerdict) instead of this shell
+          # doing it after the fact: run 51521843346 left a complete 239527-byte artifact and no
+          # /tmp/tests.rc, because this shell did not survive the command below to write it. `tee`, not a
+          # bare redirect, so the suites' stream reaches the step's stdout as it happens AND lands in the
+          # artifact — the only measured difference between the green run (7,888 lines live in the step
+          # log) and every red one (nothing until the end).
+          export FCLI_VERDICT_FILE=/tmp/tests.rc
+          export FCLI_PROGRESS_FILE=/tmp/suites.progress
+          # shellcheck disable=SC2046,SC3020,SC3064  # process substitution is bash, and this step runs bash
+          node test/run-all.mjs > >(tee /tmp/tests.txt) 2>&1
           rc=$?
-          cat /tmp/tests.txt
-          echo "$rc" > /tmp/tests.rc
-          echo "---- root runner exit status: $rc"
+          echo "---- root runner exit status: $rc" >> /tmp/tests.txt
           exit "$rc"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require
