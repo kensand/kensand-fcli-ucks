@@ -1,0 +1,9 @@
+{
+  "name": "kensand-fcli-ucks-kitchenowl",
+  "type": "module",
+  "description": "f kitchenowl: KitchenOwl household API (shopping list, meal plan, recipes, items)",
+  "keywords": [
+    "fcli-uck"
+  ],
+  "license": "MIT"
+}
