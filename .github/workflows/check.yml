@@ -195,10 +195,26 @@ jobs:
           # prints its lines regardless of which suite is running, manufacturing output
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
-          echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
-          cat /tmp/tests.txt
+          export HOME=/tmp/f-ci-home
+          mkdir -p "$HOME"
+          # PROBE (item 417): the runner as a background child, its state polled into the step's own
+          # stdout. A step whose child is waited on loses the evidence of how that child died.
+          date -u +"start %T.%N shell=$$"
+          node test/run-all.mjs > /tmp/tests.txt 2>&1 &
+          PID=$!
+          n=0
+          while kill -0 "$PID" 2>/dev/null; do
+            n=$((n+1))
+            printf 'alive %s ' "$n"
+            ps -o stat=,rss=,etimes= -p "$PID" 2>/dev/null | tr -s " "
+            printf 'size=%s\n' "$(wc -c < /tmp/tests.txt)"
+            sleep 3
+          done
+          date -u +"gone %T.%N polls=$n size=$(wc -c < /tmp/tests.txt)"
+          wait "$PID"; rc=$?
+          date -u +"waited %T.%N rc=$rc"
+          echo "---- artifact bytes: $(wc -c < /tmp/tests.txt)"
+          tail -40 /tmp/tests.txt
           echo "$rc" > /tmp/tests.rc
           echo "---- root runner exit status: $rc"
           exit "$rc"
