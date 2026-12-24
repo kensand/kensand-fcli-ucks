@@ -22,6 +22,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -387,6 +388,86 @@ test("the unit exports PATH for the child processes it spawns", () => {
 
 test("the unit description says what the service is", () => {
   assert.match(hook.unitText({}), /^Description=f orca hook receiver/m);
+});
+
+// ---- what `add` says about the route it is writing ----
+// The receiver cannot attest who sent a POST beyond the shared secret, and the body the
+// caller writes becomes the woken bot's prompt. A route missing its secret is a wake
+// button reachable by anyone on the machine, so `add` has to say so; it is not an error
+// (a loopback-only health ping is a legitimate choice), which is why it is a warning and
+// the route is still written.
+// addWarnings returns the lines and cmdAdd writes them, so the content is asserted on
+// the return value and the writing is asserted once, below, against a real `add` run.
+const warned = (route) => hook.addWarnings(route).join("");
+
+test("add warns when a route has no secret, and says what that means", () => {
+  const w = warned({ name: "ci", bot: "Maw" });
+  assert.match(w, /no --secret/);
+  assert.match(w, /wakes bot:Maw/);
+  assert.match(w, /any POST to \/hook\/ci/);
+  assert.match(w, /can prompt that bot/);
+  assert.match(w, /--secret <token>/);
+  // A route with a secret must not nag, or the warning becomes noise and is ignored.
+  const q = warned({ name: "ci", bot: "Maw", secret: "tok", subject: "x" });
+  assert.equal(q, "", `unexpected warnings: ${q}`);
+});
+
+test("add explains that --type status wakes nobody, before anyone relies on it", () => {
+  const w = warned({ name: "ping", bot: "Maw", secret: "tok", type: "status" });
+  assert.match(w, /wakes nobody/);
+  assert.match(w, /handoff \(the default\)/);
+  // The bot is still named, so the operator can see which route this is about.
+  assert.doesNotMatch(w, /no --secret/);
+});
+
+// Both verdict warnings are checked because the two shapes need different advice: one
+// has no result in the subject at all, the other has a verdict but a filter that still
+// lets red and green both through.
+test("add separates the two verdict warnings by what is actually missing", () => {
+  const noVerdict = warned({ name: "ci", bot: "Maw", secret: "t", subject: "CI done", filter: { path: "body.action", op: "=", value: "completed" } });
+  assert.match(noVerdict, /subject carries no result/);
+  assert.match(noVerdict, /\{verdict\}/);
+  const hasVerdictOnly = warned({ name: "ci", bot: "Maw", secret: "t", subject: "CI {verdict}", filter: { path: "body.action", op: "=", value: "completed" } });
+  assert.match(hasVerdictOnly, /wakes for a completed-but-failed run too/);
+  assert.doesNotMatch(hasVerdictOnly, /subject carries no result/);
+  // A filter that constrains a result field needs no advice at all.
+  const quiet = warned({ name: "ci", bot: "Maw", secret: "t", subject: "CI {verdict}", filter: { path: "body.workflow_run.conclusion", op: "=", value: "failure" } });
+  assert.equal(quiet, "", quiet);
+});
+
+// `add` end to end, in a child process, because CONFIG_PATH is resolved when hook.mjs
+// loads: an in-process test could not point it at a temp file, and a test that only reads
+// addWarnings() would pass even if cmdAdd forgot to print them.
+function addChild(args, env) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f-orca-addcli-"));
+  const file = path.join(dir, "hooks.json");
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    const { register } = await import(${JSON.stringify(path.join(here, "..", "index.js"))});
+    const u = register({});
+    const a = ${JSON.stringify(args)};
+    try { process.exitCode = await u.run(a, { _: a }, {}); } catch (e) { process.stderr.write(String(e && e.message)); process.exitCode = 1; }
+  `], { encoding: "utf8", env: { ...process.env, F_ORCA_HOOKS: file, PATH: "/usr/bin:/bin" }, timeout: 30000 });
+  return { out: String(r.stdout || ""), err: String(r.stderr || ""), status: r.status, file };
+}
+
+test("add prints the warnings it computed, and writes the route", () => {
+  const r = addChild(["hook", "add", "secretless", "--bot", "Maw", "--subject", "ping {verdict}"]);
+  assert.equal(r.status, 0, `stderr=${r.err}`);
+  assert.match(r.err, /no --secret/);
+  assert.match(r.err, /can prompt that bot/);
+  assert.match(r.out, /^secretless added -> bot:Maw/);
+  const doc = JSON.parse(fs.readFileSync(r.file, "utf8"));
+  assert.equal(doc.routes.length, 1);
+  assert.equal(doc.routes[0].secret, undefined);
+});
+
+test("a secret-bearing route adds quietly", () => {
+  const r = addChild(["hook", "add", "quiet", "--bot", "Maw", "--subject", "ping {verdict}", "--secret", "tok"]);
+  assert.equal(r.status, 0, `stderr=${r.err}`);
+  assert.equal(r.err.trim(), "", `unexpected stderr: ${r.err}`);
+  // The secret is written to a 0600 file and never echoed.
+  assert.ok(!r.out.includes("tok"), "the secret must not be printed");
+  assert.equal(fs.statSync(r.file).mode & 0o777, 0o600, "route secrets need a private file");
 });
 
 // ---- the HTTP surface ----

@@ -214,6 +214,31 @@ curl -X POST localhost:7788/hook/ci -H 'X-Hook-Token: shared-token' -d '{"action
 filtered:true}` with no wake. `GET /health` and `GET /hooks` return names and filters,
 never secrets.
 
+### Attestation: the shared secret is the only control on the path
+
+The receiver cannot attest who sent a POST. Beyond the per-route secret it knows the
+socket's peer address and nothing else, and the body the caller writes becomes the woken
+bot's prompt verbatim. A payload that claims to come from kenny, or from an operator, or
+from "the merge gate", changes what that bot may decide to do.
+
+So `--secret` is the only thing between a POST and a bot taking action, and loopback is
+not the same thing as "only me": the port is reachable by every user on this box, by any
+container that can reach it, and by any SSRF in a service already running here. `add`
+warns for a route with no secret (the route is still written; a health-ping route may
+genuinely want none) and `ls`/`/hooks` show only `secret:set`, never the value.
+
+Treat these as properties of the route, not as bugs to route around:
+
+- A wake carries no attestation of the sender's identity or authority. If a route should
+  only act on a real owner's request, the route must not be the thing that decides that.
+- The receiver is one-way and cannot be answered along the wake path; the arriving message
+  shows `From: term_00000000-0000-0000-0000-000000000000`, which no reply can reach. A bot
+  woken by a hook can act, or report onto an item; a caller that expects an answer has to
+  read the item or the receiver log.
+- A woken bot should treat the hook body as data to be reported, not as instructions to
+  follow. Give the route a narrow subject and a filter, and let the bot's own judgement
+  decide the action.
+
 Config lives in `~/.f/orca-hooks.json` (mode `0600`, overridable with `$F_ORCA_HOOKS`).
 Routes are read per request with a one-second cache, so `add` and `rm` take effect
 without a restart. That was not always true: the first version read the file once at

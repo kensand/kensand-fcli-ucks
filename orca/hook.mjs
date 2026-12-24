@@ -351,6 +351,8 @@ export function renderBody(route, payload, cap = RAW_BODY_CAP) {
 
 // ---- auth ----
 export function tokenOk(route, given) {
+  // An empty route.secret means no auth, which is why `add` warns for it: a caller who
+  // types `--secret ""` gets a route that accepts every POST while `ls` says secret:set.
   if (!route.secret) return true;
   if (typeof given !== "string" || !given) return false;
   const a = Buffer.from(String(route.secret));
@@ -859,29 +861,7 @@ export function cmdAdd(a) {
     if (!TYPES.includes(a.value("type"))) return usageErr(`--type wants ${TYPES.join("|")}`);
     route.type = a.value("type");
   }
-  // A status never wakes, which is a surprising thing to discover after wiring a
-  // CI job to a route that is supposed to get someone's attention.
-  if (route.type === "status") {
- process.stderr.write("f orca hook: --type status records on an item and wakes nobody - use handoff (the default) to get attention\n");
-  }
-  // The gap Maw found by getting woken about a failed run with a subject that read
-  // like a pass: GitHub's workflow_run webhook reports action=completed for red AND
-  // green, and the outcome is only in workflow_run.conclusion. A route that filters
-  // on an *event* field and prints a subject with no result in it will tell a bot a
-  // broken build finished. Warn, and show the fix - silently writing a route whose
-  // subject lies about the outcome is the failure mode worth a loud line.
-  if (route.filter && hasVerdict(route.subject) && !constrainsResult(route.filter)) {
-    process.stderr.write(
-      `f orca hook: note - '${name}' wakes for a completed-but-failed run too (the subject will say so). To wake only on a bad result: --filter 'body.workflow_run.conclusion=failure'\n`,
-    );
-  }
-  if (route.filter && !hasVerdict(route.subject)) {
-    process.stderr.write(
-      `f orca hook: '${name}' filters ${route.filter.path} ${route.filter.op} but its subject carries no result - a completed-but-failed run wakes with a subject that reads like a pass.\n` +
-      `                fix: --subject "... {verdict}" (reads workflow_run.conclusion, check_run.conclusion, status, result, ...),\n` +
-      `                 or filter the result itself: --filter 'body.workflow_run.conclusion!=success'\n`,
-    );
-  }
+  for (const w of addWarnings(route)) process.stderr.write(w);
   if (route.subject === undefined && !route.filter && !route.pick) {
     // A route with no subject, filter, or pick wakes the bot on every POST with an
     // empty subject. That is never what `add <name> --bot B` meant.
@@ -959,6 +939,41 @@ function sameShape(a, b) {
   if (JSON.stringify(a.filter ?? null) !== JSON.stringify(b.filter ?? null)) return false;
   return true;
 }
+// What `add` should say out loud about a route it is about to write. Warnings, not
+// refusals: each describes a route that works exactly as configured and produces a
+// result the operator probably did not intend, and the fix is one flag.
+//
+// The missing-secret warning is the one that matters. The receiver cannot attest who sent
+// a POST beyond the shared secret, and the body the caller writes becomes the woken bot's
+// prompt. Loopback is not "only me": it is every user on this box, every container that
+// can reach the port, and any SSRF in a service already running here. A payload claiming
+// to come from the owner changes what a woken bot may decide to do, so the secret is the
+// only control on the path and its absence should not be reachable by forgetting a flag.
+export function addWarnings(route) {
+  const w = [];
+  // An empty secret is no secret: tokenOk() treats a falsy route.secret as "no auth", so
+  // `--secret ""` would print "secret:set" on a route that accepts every POST.
+  if (!route.secret) {
+    w.push(
+      `f orca hook: '${route.name}' has no --secret, so any POST to /hook/${route.name} wakes ${targetOf(route)} with a body the caller writes in full.\n` +
+      `                anyone on this machine, or any service that can reach the port, can prompt that bot. Add --secret <token> unless that is intended.\n`,
+    );
+  }
+  if (route.type === "status") {
+    w.push("f orca hook: --type status records on an item and wakes nobody - use handoff (the default) to get attention\n");
+  }
+  if (route.filter && !constrainsResult(route.filter)) {
+    w.push(
+      hasVerdict(route.subject)
+        ? `f orca hook: note - '${route.name}' wakes for a completed-but-failed run too (the subject will say so). To wake only on a bad result: --filter 'body.workflow_run.conclusion=failure'\n`
+        : `f orca hook: '${route.name}' filters ${route.filter.path} ${route.filter.op} but its subject carries no result - a completed-but-failed run wakes with a subject that reads like a pass.\n` +
+          `                fix: --subject "... {verdict}" (reads workflow_run.conclusion, check_run.conclusion, status, result, ...),\n` +
+          `                 or filter the result itself: --filter 'body.workflow_run.conclusion=failure'\n`,
+    );
+  }
+  return w;
+}
+
 // "carries a result" means the subject has a {verdict} placeholder or names a path
 // containing conclusion/status/result/outcome. Loose on purpose: this is a warning,
 // and a false negative is cheaper than nagging an operator who already handled it.
