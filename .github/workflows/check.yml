@@ -195,13 +195,33 @@ jobs:
           # prints its lines regardless of which suite is running, manufacturing output
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
+          #
+          # CORRECTION TO THAT LAST SENTENCE, from item 417: stderr does not work either. A process whose
+          # stdout is redirected to a file buffers BOTH streams in userspace until it exits — measured
+          # here, `node x.mjs > file` read at 1.5/3/4.5 s of a 6 s run: 0, 0, 0 bytes, then the whole
+          # thing. So "emit progress on stderr" would have produced exactly the silence this step is
+          # killed for. The runner now records progress in a file (FCLI_PROGRESS_FILE) as each suite
+          # STARTS, which is state-true and survives the buffering, and nothing in this step prints a
+          # line that does not describe what the runner actually did.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
+          # The suites run in the FOREGROUND — two backgrounded attempts (51519926833, 51520413801) left
+          # an empty artifact — and this step emits nothing while they run. The verdict is not written
+          # here at all: the runner records it itself, in /tmp/tests.rc, at the moment it computes it
+          # (test/run-all.mjs, recordVerdict), which is the only place it can be recorded from given that
+          # this shell has been observed not to survive the command below it.
+          #
+          # `|| echo` is not a swallow: a runner killed by a signal exits 128+n and writes its own file
+          # with the same number. The fallback only fires when that write never happened, and it says so
+          # in the artifact rather than leaving the next step to guess.
+          export FCLI_VERDICT_FILE=/tmp/tests.rc
+          export FCLI_PROGRESS_FILE=/tmp/suites.progress
+          node test/run-all.mjs > /tmp/tests.txt 2>&1 \
+            || echo "---- root runner exit status: $? (recorded by the step, after the runner was already gone)" >> /tmp/tests.txt
+          echo "recorded by the runner: $(cat /tmp/tests.rc 2>/dev/null || echo 'NOTHING - the runner died before recording')"
           cat /tmp/tests.txt
-          echo "$rc" > /tmp/tests.rc
-          echo "---- root runner exit status: $rc"
-          exit "$rc"
+          # Read back, not remembered: if this shell is killed, the file already holds the truth, and the
+          # next step grades the file rather than a message in a log that may not exist.
+          exit "$(cat /tmp/tests.rc 2>/dev/null || echo 1)"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require
       # it to have reported at least one suite that ACTUALLY RAN, by name.
