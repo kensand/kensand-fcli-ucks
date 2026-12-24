@@ -110,7 +110,7 @@ jobs:
       - name: test suites (probe: sleep only, no repo)
         run: |
           echo "start $(date -u +%T)"
-          sleep 120
+          for i in $(seq 1 60); do echo "tick $i $(date -u +%T)"; sleep 5; done
           echo "SURVIVED-THE-SLEEP $(date -u +%T)"
           echo 0 > /tmp/tests.txt
           echo 0 > /tmp/tests.rc
