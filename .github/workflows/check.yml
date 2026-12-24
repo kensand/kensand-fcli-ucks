@@ -196,43 +196,36 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          # THE VERDICT IS WRITTEN BEFORE node IS SPAWNED, BY THE BACKGROUND GROUP THAT RUNS IT.
-          # The failure this fixes is measured in run 51514112086 (raw job log, job 159202240175):
-          #   05:04:25.9874405Z  suites that ACTUALLY RAN: 8 of 19 considered; ... blocking: 1
-          #   05:04:25.9886148Z  ##[error]Process completed with exit code 1.
-          # The table is complete (490600 bytes, `cat` ran), and the statements after it -- `wait`,
-          # `rc=$?`, `echo "$rc" > /tmp/tests.rc` -- never printed. /tmp/tests.rc therefore did not
-          # exist and step 8 reported a finished suite run as "it never finished, so nothing was
-          # proved", on every push since a3c387e. The rule this encodes: a verdict recorded by a
-          # statement that runs after the child is a verdict that may never be recorded. So the group
-          # writes its own status, and the leftover value means "no status recorded".
+          # THE SUITE RUNNER RUNS IN THE FOREGROUND, AND THE VERDICT FILE IS WRITTEN IMMEDIATELY
+          # AFTER IT. This is origin/main's shape, and it is back after two attempts to out-think the
+          # runner failed. What the failures taught, in order:
           #
-          # 127 as the default, not 0: if the run is killed mid-suite the group writes nothing, and 0
-          # there would certify an interrupted run as a green one -- the same lie, from the other side.
-          # A killed run is also why the leftover cannot be trusted as a verdict; step 8 grades the
-          # artifact, which the child wrote, alongside this code.
+          #   run 51514112086  node in background + parent polls + `wait` in the step shell. The table
+          #                    was complete (490600 bytes) and the statements after the wait -- `rc=$?`,
+          #                    `echo "$rc" > /tmp/tests.rc` -- never printed. /tmp/tests.rc missing, step 8
+          #                    reported a finished run as "it never finished".
+          #   run 51519926833  `{ node ...; echo "$rc" > /tmp/tests.rc; } &` so the runner wrote its own
+          #                    verdict. The artifact was EMPTY and /tmp/tests.rc kept the leftover default.
+          #                    In bash a `{ ...; } &` holding one command is that command itself, so node
+          #                    inherited the background pid and anything that killed node killed the writer.
+          #   run 51520413801  same, with `( ... ) &` to put a writer shell between them. Identical: empty
+          #                    artifact, leftover default. So backgrounding node is what loses the artifact
+          #                    -- it is not about where the write statement sits -- and node in the
+          #                    background does not survive this step at all.
           #
-          # What is PROVEN and what is not. Locally, in twelve harnesses (foreground and background,
-          # SIGHUP/INT/TERM/KILL to the group and to the script pid, signalled while the child ran and
-          # after it exited), the foreground shape never lost its tail and the background-then-parent-writes
-          # shape never lost the file either -- so I could not reproduce the runner's behaviour, and the
-          # trigger is a property of the runner's step host that I cannot demonstrate here. What local
-          # testing did establish: this shape survives every kill I can throw at it, including the
-          # mid-run kill that no shape survives, and it is the only arrangement where the verdict cannot
-          # depend on a statement that might not run. If the runner still loses it, the remaining
-          # explanation is the one local testing keeps refuting, and that is worth a line in the log.
-          echo 127 > /tmp/tests.rc
-          # `node` runs as a CHILD OF A SHELL, not as a brace group. The measured reason (run 51519926833,
-          # the previous attempt): with `{ node ...; echo "$rc" > /tmp/tests.rc; } &` the group's own
-          # statements never executed -- the artifact was empty and /tmp/tests.rc kept the leftover 127 --
-          # while the outer shell survived to run `cat` and `exit`. In bash, a `{ ...; } &` with a single
-          # command is the command itself, so node inherited the background's pid and whatever signal took
-          # node out took the writer with it. An intermediate shell means the writer is a different process
-          # from the one that gets the traffic.
-          ( node test/run-all.mjs > /tmp/tests.txt 2>&1; rc=$?; echo "$rc" > /tmp/tests.rc; echo "---- root runner exit status: $rc" ) &
-          wait "$!"
+          # Foreground is the shape with runner evidence of working: it is what produced complete step-7
+          # logs on every run through 143877e, including one where a suite was red and step 8 correctly
+          # reported the exit status. No mechanism for the background losses has been demonstrated; the
+          # twelve local harnesses I ran (both shapes, four signals, killed during and after the child)
+          # lost nothing, so this is decided by runner evidence rather than by a local repro. If the
+          # foreground shape loses the write again, the next thing to suspect is the ~104 s silence before
+          # the artifact flushes, not the process topology.
+          node test/run-all.mjs > /tmp/tests.txt 2>&1
+          rc=$?
+          echo "$rc" > /tmp/tests.rc
           cat /tmp/tests.txt
-          exit "$(cat /tmp/tests.rc)"
+          echo "---- root runner exit status: $rc"
+          exit "$rc"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require
       # it to have reported at least one suite that ACTUALLY RAN, by name.
