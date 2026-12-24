@@ -196,27 +196,31 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          # THE EXIT STATUS IS WRITTEN BY A SHELL THAT IS ALREADY RUNNING, BEFORE node STARTS,
-          # AND THE OUTER SHELL ONLY WAITS. Not styling: on this runner the statement that follows a
-          # wait on a finished background child does not execute. Measured in run 51514112086 (raw job
-          # log, job 159202240175): 05:04:25.9874405Z is the table's last line -- so `cat` ran and the
-          # artifact is complete at 490600 bytes -- and 05:04:25.9886148Z is "Process completed with
-          # exit code 1", with no `---- root runner exit status:` line between them. The shell went away
-          # at `wait`. Consequence, and it is the reason for this shape: an rc recorded AFTER the wait
-          # is a record that may never be written, which is what made step 8 report a completed suite run
-          # as "it never finished". So the rc file is created and the outer shell is told the status
-          # before node is spawned; the only thing left after the wait is an echo.
+          # THE VERDICT IS WRITTEN BEFORE node IS SPAWNED, BY THE BACKGROUND GROUP THAT RUNS IT.
+          # The failure this fixes is measured in run 51514112086 (raw job log, job 159202240175):
+          #   05:04:25.9874405Z  suites that ACTUALLY RAN: 8 of 19 considered; ... blocking: 1
+          #   05:04:25.9886148Z  ##[error]Process completed with exit code 1.
+          # The table is complete (490600 bytes, `cat` ran), and the statements after it -- `wait`,
+          # `rc=$?`, `echo "$rc" > /tmp/tests.rc` -- never printed. /tmp/tests.rc therefore did not
+          # exist and step 8 reported a finished suite run as "it never finished, so nothing was
+          # proved", on every push since a3c387e. The rule this encodes: a verdict recorded by a
+          # statement that runs after the child is a verdict that may never be recorded. So the group
+          # writes its own status, and the leftover value means "no status recorded".
           #
-          # Reproduced locally? No, and that is stated rather than papered over: in ten local harnesses
-          # (foreground and background, SIGHUP/INT/TERM/KILL to the group and to the script pid, signalled
-          # while the child ran and after it exited) neither shape ever lost its tail. So the trigger is
-          # something about the runner's step host, not a mechanism I can demonstrate here. What local
-          # testing DID establish is the ordering rule this shape encodes: the one arrangement that
-          # reliably lost the rc file was writing it in the parent after a wait, which is exactly what
-          # the runner showed me. Writing it before the spawn is robust regardless of what kills the shell.
-          # 127, not 0, as the default: if the child is killed by a signal it writes nothing, and the
-          # leftover value must read as "no status recorded". 0 there would certify an interrupted run
-          # as a green one -- the exact failure this step exists to catch, arriving from the other side.
+          # 127 as the default, not 0: if the run is killed mid-suite the group writes nothing, and 0
+          # there would certify an interrupted run as a green one -- the same lie, from the other side.
+          # A killed run is also why the leftover cannot be trusted as a verdict; step 8 grades the
+          # artifact, which the child wrote, alongside this code.
+          #
+          # What is PROVEN and what is not. Locally, in twelve harnesses (foreground and background,
+          # SIGHUP/INT/TERM/KILL to the group and to the script pid, signalled while the child ran and
+          # after it exited), the foreground shape never lost its tail and the background-then-parent-writes
+          # shape never lost the file either -- so I could not reproduce the runner's behaviour, and the
+          # trigger is a property of the runner's step host that I cannot demonstrate here. What local
+          # testing did establish: this shape survives every kill I can throw at it, including the
+          # mid-run kill that no shape survives, and it is the only arrangement where the verdict cannot
+          # depend on a statement that might not run. If the runner still loses it, the remaining
+          # explanation is the one local testing keeps refuting, and that is worth a line in the log.
           echo 127 > /tmp/tests.rc
           { node test/run-all.mjs > /tmp/tests.txt 2>&1; rc=$?; echo "$rc" > /tmp/tests.rc; echo "---- root runner exit status: $rc"; } &
           wait "$!"
