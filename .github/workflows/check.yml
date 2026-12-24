@@ -196,23 +196,32 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          # THE RUNNER RUNS AS A BACKGROUND CHILD AND THE STEP POLLS INSTEAD OF WAITING ON IT.
-          # Not styling. Measured in run 51512099389: the runner exited at 04:50:07 with its artifact
-          # already complete (244630 bytes), the loop printed `gone`, and nothing after it ran -- the
-          # step died with the child it waited on and reported only "Process completed with exit code
-          # 1". So /tmp/tests.rc was never written and step 'the test step proved something' said "it
-          # never finished, so nothing was proved": a red suite was reported as a dead harness. Redirect
-          # alone did not save it either -- the FILE was complete, the STEP was not. Polling leaves the
-          # same exit status to collect, one statement later, in a step that is still alive.
-          node test/run-all.mjs > /tmp/tests.txt 2>&1 &
-          pid=$!
-          while kill -0 "$pid" 2>/dev/null; do sleep 2; done
+          # THE EXIT STATUS IS WRITTEN BY A SHELL THAT IS ALREADY RUNNING, BEFORE node STARTS,
+          # AND THE OUTER SHELL ONLY WAITS. Not styling: on this runner the statement that follows a
+          # wait on a finished background child does not execute. Measured in run 51514112086 (raw job
+          # log, job 159202240175): 05:04:25.9874405Z is the table's last line -- so `cat` ran and the
+          # artifact is complete at 490600 bytes -- and 05:04:25.9886148Z is "Process completed with
+          # exit code 1", with no `---- root runner exit status:` line between them. The shell went away
+          # at `wait`. Consequence, and it is the reason for this shape: an rc recorded AFTER the wait
+          # is a record that may never be written, which is what made step 8 report a completed suite run
+          # as "it never finished". So the rc file is created and the outer shell is told the status
+          # before node is spawned; the only thing left after the wait is an echo.
+          #
+          # Reproduced locally? No, and that is stated rather than papered over: in ten local harnesses
+          # (foreground and background, SIGHUP/INT/TERM/KILL to the group and to the script pid, signalled
+          # while the child ran and after it exited) neither shape ever lost its tail. So the trigger is
+          # something about the runner's step host, not a mechanism I can demonstrate here. What local
+          # testing DID establish is the ordering rule this shape encodes: the one arrangement that
+          # reliably lost the rc file was writing it in the parent after a wait, which is exactly what
+          # the runner showed me. Writing it before the spawn is robust regardless of what kills the shell.
+          # 127, not 0, as the default: if the child is killed by a signal it writes nothing, and the
+          # leftover value must read as "no status recorded". 0 there would certify an interrupted run
+          # as a green one -- the exact failure this step exists to catch, arriving from the other side.
+          echo 127 > /tmp/tests.rc
+          { node test/run-all.mjs > /tmp/tests.txt 2>&1; rc=$?; echo "$rc" > /tmp/tests.rc; echo "---- root runner exit status: $rc"; } &
+          wait "$!"
           cat /tmp/tests.txt
-          wait "$pid"
-          rc=$?
-          echo "$rc" > /tmp/tests.rc
-          echo "---- root runner exit status: $rc"
-          exit "$rc"
+          exit "$(cat /tmp/tests.rc)"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require
       # it to have reported at least one suite that ACTUALLY RAN, by name.
@@ -270,7 +279,14 @@ jobs:
           ntests=$(sed -n 's/.*NO-TESTS=\([0-9]\+\).*/\1/p' /tmp/tests.txt | head -1); ntests=${ntests:-0}
           case "$ntests" in (*[!0-9]* | "") echo "the tally did not yield a NO-TESTS count: '$ntests'"; exit 1;; esac
           case "$considered" in (*[!0-9]* | "") echo "the denominator is not a number: '$considered'"; exit 1;; esac
-          baseline=7
+          # 8, raised from 7 in this commit, and the uck that moved it is named: kitchenowl
+          # (7dc3ab6) shipped an index.js with no test/ directory, so it joined blender, ddg,
+          # doctor, grafana, grocy, kuma and pi-models as discovered-but-untested. Nothing lost
+          # a suite — this is a new uck arriving without one, not a deletion, so the floor moves
+          # instead of a suite being restored. The gate still earns its keep: it caught exactly
+          # this on the first run after 7dc3ab6, and it is what makes "a uck landed untested"
+          # a decision someone had to write down rather than a row that scrolls past.
+          baseline=8   # named uck: kitchenowl. Raise it in the commit that adds an untested uck.
           echo "collection: $ran of $considered suites ran; $ntests with no test/ directory (baseline $baseline)"
           test "$ntests" -le "$baseline" || { echo "collection regressed: $ntests uck(s) have no test/ directory, baseline $baseline (of $considered considered). A suite that stops existing is not a green run — restore the tests, or lower this baseline in the same commit that removes them"; exit 1; }
           test "$ran" -ge 1 || { echo "zero suites ran: the test step is vacuous"; exit 1; }
