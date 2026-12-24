@@ -215,12 +215,17 @@ jobs:
           # in the artifact rather than leaving the next step to guess.
           export FCLI_VERDICT_FILE=/tmp/tests.rc
           export FCLI_PROGRESS_FILE=/tmp/suites.progress
+          # `&& echo` ONLY: never `||`. The runner's last act is to append its own marker to the artifact
+          # (test/run-all.mjs, recordVerdict), so the step's fallback has to be the thing that runs when
+          # the runner could not write it — and a `||` here also fires whenever the RUN is red, which is a
+          # verdict, not a missing record. Run 51526527839 printed both markers on a red run for exactly
+          # that reason: one from the runner, one from a step that could not tell red from absent.
           node test/run-all.mjs > /tmp/tests.txt 2>&1 \
-            || echo "---- root runner exit status: $? (recorded by the step, after the runner was already gone)" >> /tmp/tests.txt
-          echo "recorded by the runner: $(cat /tmp/tests.rc 2>/dev/null || echo 'NOTHING - the runner died before recording')"
-          cat /tmp/tests.txt
+            && echo "---- root runner exit status: 0 (the step saw the runner exit cleanly)" >> /tmp/tests.txt
           # Read back, not remembered: if this shell is killed, the file already holds the truth, and the
           # next step grades the file rather than a message in a log that may not exist.
+          echo "recorded by the runner: $(cat /tmp/tests.rc 2>/dev/null || echo 'NOTHING - the runner died before recording')"
+          cat /tmp/tests.txt
           exit "$(cat /tmp/tests.rc 2>/dev/null || echo 1)"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require

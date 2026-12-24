@@ -233,7 +233,7 @@ function progress(line) {
 function recordVerdict(code, note) {
   const where = process.env.FCLI_VERDICT_FILE;
   if (!where) return;
-  const marker = `---- root runner exit status: ${code}${note ? ` (${note})` : ""}`;
+  // 1. The file, first, because it is the record the next CI step grades and nothing else depends on it.
   try {
     const fd = fs.openSync(where, "w");
     fs.writeSync(fd, String(code));
@@ -241,14 +241,20 @@ function recordVerdict(code, note) {
   } catch (e) {
     process.stderr.write(`root runner: computed exit ${code} but could not write ${where}: ${e.message}\n`);
   }
-  // The marker goes to the SAME fd as the artifact (the CI step points stderr at stdout), not to
-  // process.stdout. stdout of this process is the byte-faithful table three guards assert on, and a
-  // summary is only gradeable if appending a line to it cannot move what they match.
+  // 2. The artifact's own last line LAST, and it is the LAST thing this process does, for a reason that
+  //    is now measured rather than assumed (run 51526527839): in bash the status of an `&&` chain is the
+  //    status of its LAST command, so any write this process makes after the marker — the verdict file,
+  //    or a pending stdout flush — can make a clean exit look failed to the step's `|| fallback`, which
+  //    then appends a SECOND, contradictory marker to the same artifact. Two runs of this file, two
+  //    markers, one green. Keeping the marker last leaves the chain's final status as the exit code the
+  //    CI step asked about and nothing else.
+  //
+  // Written to fd 1 rather than process.stdout because the CI step redirects the artifact there and this
+  // bypasses this process's own buffered stream — the buffering whose silence is the thing killing the
+  // step. The artifact is graded byte-for-byte by guards that match the summary, and one trailing line
+  // after the tally is what lets a reader tell a complete artifact from the corpse of a truncated run.
   try {
-    // fd 1 through /proc/self/fd, not `fs.openSync(1)`: the same bytes the artifact gets, without
-    // touching this process's buffered stdout stream (whose flush order is the reason this whole
-    // investigation exists).
-    fs.writeSync(1, `${marker}\n`);
+    fs.writeSync(1, `---- root runner exit status: ${code}${note ? ` (${note})` : ""}\n`);
   } catch (e) {
     process.stderr.write(`root runner: could not record the verdict marker: ${e.message}\n`);
   }
