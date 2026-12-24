@@ -1,50 +1,36 @@
-// The offline contract of `f blender`, plus a written-out blocker for the half that cannot be
-// tested offline as the uck is written today.
+// The offline contract of `f blender`: the usage surface (no server) and the reply envelope
+// (a fixture this file controls). The old "cannot be tested offline" blocker is gone; see
+// PART TWO.
 //
-// WHAT IS PROVEN HERE (no server, no port): the usage surface and its exit code, `status` and
-// `stop` against no server, the refused-port message, that the client never spawns a real
+// WHAT IS PROVEN, PART ONE (no server, no port): the usage surface and its exit code, `status`
+// and `stop` against no server, the refused-port message, that the client never spawns a real
 // Blender, and that it keeps no verb allow-list. Those are all answered before a socket opens.
 //
-// WHAT IS SKIPPED, AND WHY THE SKIPS ARE THE HONEST ANSWER. Eight rows below assert what a
-// REPLY does — the {ok,data}/{ok:false,error} envelope, exit 1 on `{ok:false}`, the `{cmd,args}`
-// request frame, arguments staying strings, empty-string positional slots, the truncated and
-// traceback reply paths, "connection closed with no response", the 600 s socket bound. They need
-// a server the uck will actually talk to, and `f blender` gives a test no way to supply one:
-// HOST/PORT are module-level constants (blender/index.js:16-17) with no flag and no env
-// override, so a fixture has to own 127.0.0.1:9876. On this box it cannot. Measured on node
-// v26.12.1, identically inside a drive() child and outside it (reproduction: the file printed at
-// the bottom of this header):
+// WHAT IS PROVEN, PART TWO (a reply from a fixture): the {ok,data}/{ok:false,error} envelope,
+// exit 1 on `{ok:false}`, the `{cmd,args}` request frame on one newline, arguments staying
+// STRINGS, empty-string positional slots surviving, the truncated/garbage and traceback reply
+// paths, "connection closed with no response", a server that accepts and never answers not
+// looking like success, and an unknown verb reaching the server. They run against an ephemeral
+// fixture on an OS-assigned free port, reached through the BLENDER_HOST/BLENDER_PORT override
+// (blender/index.js), so the fixture never owns 127.0.0.1:9876 — the hardcoded-port blocker this
+// file used to report as INCOMPLETE. `drive` sanitizes the parent's BLENDER_* away, so the
+// override here comes only from each call's cfg.env; a normal run of the uck is unchanged.
 //
-//     await srv.listen(9876, "127.0.0.1")            -> resolves, srv.address() set, bound=true
-//     net.connect({ port: 9876, host: "127.0.0.1" }) -> "error" ECONNREFUSED
+// WHY THE OLD HARDCODED-PORT SKIPS WERE RIGHT AT THE TIME, and are now replaced: with no env
+// seam, a fixture had to bind 9876, and on the box this file was written 9876 accepted nothing
+// (bind reported success, connect got ECONNREFUSED). Two shortcuts were rejected then and still
+// are now — grading a live server on 9876 (a dangerous false pass) and faking the reply in-process
+// (asserts the fixture, not the uck). The override removes the need for both.
 //
-// A listener accepts its own connections on every other port on this machine; on 9876 the bind
-// reports success and nothing is ever accepted, with no error anywhere to point at. Whatever
-// owns that port, the consequence for a test is the same, and two ways of hiding it were tried
-// and rejected:
+// ALSO UNPROVEN, BY DESIGN: that blender_server.py implements these verbs and every scene
+// behaviour (a fixture stands in for it; these rows grade the CLIENT), and the 30 s `start`
+// convergence loop. `start` is never invoked here — it spawns a real `blender --background`.
 //
-//   1. Asserting against the real blender server that was in fact listening on 9876 when this
-//      file was first written. Two rows went GREEN. They were grading a live scene I do not own
-//      — the most dangerous kind of pass — and they turned red the moment that server stopped.
-//   2. Faking the reply in-process. That would assert my fixture, not the uck.
-//
-// The seam that turns all eight rows into real ones is one line in the uck: read
-// BLENDER_HOST/BLENDER_PORT (or a `--port` flag) at module load, or export `request()` so a
-// suite can drive it against an ephemeral fixture. Until then this file reports INCOMPLETE,
-// which test/lib/run-suite.mjs refuses to print as a pass.
-//
-// ALSO UNPROVEN EITHER WAY: that blender_server.py implements these verbs, every scene
-// behaviour, and the 30 s `start` convergence loop (a 30 s test is not one anyone runs). `start`
-// is never invoked here — it spawns a real `blender --background`.
-//
-//   reproduction:  node /home/kenny/tmp/probe_bind.mjs
-//
-// Two mechanical notes for whoever picks this up, both learned the slow way: a `net.createServer`
-// handler takes the SOCKET, not `(req, res)` — the http form throws inside the handler, kills the
-// socket, and the failure surfaces ten minutes later as a client timeout pointing at this file.
-// And node runs top-level tests in one file CONCURRENTLY, so if a seam ever makes these fixtures
-// share a port, serialize them (describe({concurrency:false}) will not help: it serialises
-// subtests, not sibling tests).
+// Two mechanical notes, both learned the slow way: a `net.createServer` handler takes the SOCKET,
+// not `(req, res)` — the http form throws inside the handler, kills the socket, and the failure
+// surfaces much later as a client timeout pointing at this file. And node runs top-level tests in
+// one file CONCURRENTLY, so each fixture binds `listen(0)` (the OS hands back a free port) and
+// hands that port to its own child via cfg.env — sibling tests never share a port.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -53,15 +39,12 @@ import { fileURLToPath } from "node:url";
 import { drive, strippedSource } from "../../test/lib/drive-uck.mjs";
 
 const MODULE = fileURLToPath(new URL("../index.js", import.meta.url));
-const PORT = 9876; // hardcoded in the uck; there is no flag to move it
+const DEFAULT_PORT = 9876; // the shipped default; only overridden per-test by a fixture
 
-const UNPROVEN =
-  "blocked on the uck: HOST/PORT are constants and neither BLENDER_PORT nor an exported request() exists, so a suite cannot point the client at a fixture — and a fixture bound to 9876 on this box accepts nothing (see header)";
-
-/** Is the uck's fixed port serving? Used to skip and to label, never to fake. */
-function portBusy() {
+/** Is a blender server serving on the shipped default port? Used to skip and to label, never to fake. */
+function defaultPortBusy() {
   return new Promise((res) => {
-    const p = net.connect({ host: "127.0.0.1", port: PORT, timeout: 400 });
+    const p = net.connect({ host: "127.0.0.1", port: DEFAULT_PORT, timeout: 400 });
     p.on("connect", () => {
       p.destroy();
       res(true);
@@ -74,8 +57,8 @@ function portBusy() {
   });
 }
 
-// A single promise, so every row in this file agrees on the port state instead of racing it.
-const BUSY = portBusy();
+// A single promise, so every default-port row agrees on the port state instead of racing it.
+const BUSY = defaultPortBusy();
 
 // node:test evaluates `skip` BEFORE the body runs, so a condition only knowable at run time
 // cannot be awaited inside the test — `return { skip }` from a body is IGNORED, and the test is
@@ -93,6 +76,48 @@ const blender = (tokens, opts = {}) =>
   // uck's own socket timeout defaults to 600 s — right for a Cycles render, fatal for a suite —
   // so without a short deadline any fixture that fails to answer parks the run for ten minutes.
   drive(MODULE, { argv: [], args: { _: tokens }, stubChild: true, timeout: 2000, ...opts });
+
+/**
+ * A driven `f blender` call against a fixture SERVER that lives IN THE SAME CHILD as the uck.
+ *
+ * WHY NOT A PARENT-SIDE FIXTURE: drive() runs the child with spawnSync, which BLOCKS the
+ * parent's event loop until the child exits. A net server in the parent therefore cannot accept
+ * the child's connection or send a reply — the child connects into the kernel backlog, writes,
+ * and waits for bytes the frozen parent will never produce until after the timeout. Measured
+ * directly: a parent-side fixture gives `EV connect` then silence and a hard-timeout; the same
+ * fixture in the child gives a clean reply. (mqtt/test carries the same note: "a daemon bound in
+ * the parent is not observable from the child's read".) So the fixture is built inside the child
+ * here, on an OS-assigned free port, and the uck reads that port from BLENDER_PORT.
+ *
+ * reply is a JS expression string evaluated in the child as `(sock, requestLine) => { … }`: it
+ * scripts exactly the bytes the uck reads, so a raw write (not JSON.stringify) exercises the
+ * parse and truncation paths. Returns drive's { code, out, err, record }.
+ */
+function driveWithFixture(tokens, onReq, opts = {}) {
+  // onReq is `(sock, line) => { … }` source. It is wrapped in the in-child fixture that binds
+  // listen(0) and sets BLENDER_PORT before the uck imports (see the drive() fixture hook). The
+  // server is unref'd so a lingering keep-alive cannot keep the child past the command.
+  const fixture =
+    `async (net) => {
+  const __onReq = ${onReq};
+  const __srv = net.createServer((sock) => {
+    let __b = "";
+    sock.on("data", (d) => { __b += d.toString(); if (__b.includes("\\n")) __onReq(sock, __b); });
+    sock.on("error", () => {});
+  });
+  await new Promise((r) => __srv.listen(0, "127.0.0.1", r));
+  process.env.BLENDER_PORT = String(__srv.address().port);
+  __srv.unref();
+}`;
+  return drive(MODULE, {
+    argv: [],
+    args: { _: tokens },
+    stubChild: true,
+    timeout: 2500,
+    fixture,
+    ...opts,
+  });
+}
 
 // ---- what the client does before it opens a socket ----
 
@@ -171,19 +196,93 @@ test("no row here reaches a real Blender, and none can spawn one", () => {
   // --background` and then waits up to 30 s for the port; no test invokes it, and every child
   // spawn is stubbed, so neither the 30 s test nor a stray Blender process can appear.
   const { src } = strippedSource(MODULE);
-  assert.match(src, /const PORT = 9876/, "if a BLENDER_PORT seam ever lands, un-skip the eight rows above and use an ephemeral port");
+  assert.match(src, /const PORT = Number\(process\.env\.BLENDER_PORT\) \|\| 9876/, "the env seam is what the fixture rows below rely on; if it is removed, they go back to being un-testable");
   assert.match(src, /PID_FILE = path\.join\(os\.tmpdir\(\), "f_blender_server\.pid"\)/, "the pid file this file deliberately never writes");
   const r = blender(["status"]);
   assert.equal(r.record.child.length, 0);
 });
 
-// ---- the eight rows the uck does not yet allow ----
+// ---- what a reply does, against a fixture that lives in the child ----
 
-test("a reply is printed as the raw JSON envelope, and ok:false is exit 1", { skip: UNPROVEN }, () => {});
-test("the request frame is {cmd, args} on one newline-terminated line", { skip: UNPROVEN }, () => {});
-test("numeric and JSON-ish arguments travel as STRINGS, unconverted", { skip: UNPROVEN }, () => {});
-test("the argument list keeps empty strings, so positional slots cannot shift", { skip: UNPROVEN }, () => {});
-test("a truncated or garbage reply is an error, not a crash or a printed undefined", { skip: UNPROVEN }, () => {});
-test("a connection closed without a reply is reported as such", { skip: UNPROVEN }, () => {});
-test("a server that accepts and never answers cannot look like success", { skip: UNPROVEN }, () => {});
-test("an unknown verb reaches the server, which owns the error", { skip: UNPROVEN }, () => {});
+// Each row runs the uck against an in-child fixture on an OS-assigned free port (see
+// driveWithFixture for why the fixture cannot be in the parent). No row reaches 9876 and no row
+// can hang the run: drive's per-call child deadline bounds every fixture, including the one that
+// deliberately never answers. Where a row asserts on what the CLIENT SENT, the fixture echoes the
+// received frame back as the reply and the parent asserts on the uck's own stdout — the child
+// cannot run node:assert, only the parent can.
+
+test("a reply is printed as the raw JSON envelope, and ok:false is exit 1", () => {
+  const up = driveWithFixture(["ping"], `(sock) => sock.end(JSON.stringify({ ok: true, data: "pong" }) + "\\n")`);
+  assert.equal(up.code, 0, up.err);
+  assert.deepEqual(JSON.parse(up.out), { ok: true, data: "pong" }, "the envelope is echoed verbatim, not re-wrapped");
+
+  const down = driveWithFixture(["info"], `(sock) => sock.end(JSON.stringify({ ok: false, error: "boom" }) + "\\n")`);
+  assert.equal(down.code, 1, "ok:false is a command failure, exit 1");
+  assert.deepEqual(JSON.parse(down.out), { ok: false, error: "boom" });
+});
+
+test("the request frame is {cmd, args} on one newline-terminated line", () => {
+  // The fixture echoes the parsed frame back; a frame that is not one JSON value + newline makes
+  // JSON.parse throw inside the child, so the reply never arrives and the parent sees a failure.
+  const r = driveWithFixture(
+    ["add", "cube", "A"],
+    `(sock, line) => sock.end(JSON.stringify({ ok: true, data: JSON.parse(line) }) + "\\n")`,
+  );
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(JSON.parse(r.out).data, { cmd: "add", args: ["cube", "A"] }, "the exact wire shape the server parses");
+});
+
+test("numeric and JSON-ish arguments travel as STRINGS, unconverted", () => {
+  const r = driveWithFixture(
+    ["2020box", "400", "[1,2]", "true"],
+    `(sock, line) => sock.end(JSON.stringify({ ok: true, data: JSON.parse(line).args }) + "\\n")`,
+  );
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(
+    JSON.parse(r.out).data,
+    ["400", "[1,2]", "true"],
+    "the verb is cmd; the tokens after it travel as strings and the server owns all parsing",
+  );
+});
+
+test("the argument list keeps empty strings, so positional slots cannot shift", () => {
+  const r = driveWithFixture(
+    ["set", "Cube", "", "1"],
+    `(sock, line) => sock.end(JSON.stringify({ ok: true, data: JSON.parse(line).args }) + "\\n")`,
+  );
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(JSON.parse(r.out).data, ["Cube", "", "1"], "an empty positional survives, not dropped (verb is cmd, not args)");
+});
+
+test("a truncated or garbage reply is an error, not a crash or a printed undefined", () => {
+  const r = driveWithFixture(["info"], `(sock) => sock.end("{ not json at all\\n")`);
+  assert.equal(r.code, 1, "a bad reply fails the command");
+  assert.match(r.err, /bad response:/, r.err);
+  assert.equal(r.out, "", "nothing half-parsed reaches stdout");
+  assert.doesNotMatch(r.err, /undefined/);
+});
+
+test("a connection closed without a reply is reported as such", () => {
+  const r = driveWithFixture(["ping"], `(sock) => sock.destroy()`);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /connection closed with no response/, r.err);
+});
+
+test("a server that accepts and never answers cannot look like success", () => {
+  // The fixture accepts and stays silent; the client must not report success. drive's child
+  // deadline (not the uck's 600 s default) is what ends the run, so this row cannot park CI.
+  const r = driveWithFixture(["ping"], `() => {}`);
+  assert.notEqual(r.code, 0, "no reply must never be reported as success");
+});
+
+test("an unknown verb reaches the server, which owns the error", () => {
+  const r = driveWithFixture(
+    ["frobnicate"],
+    `(sock, line) => {
+      const cmd = JSON.parse(line).cmd;
+      sock.end(JSON.stringify({ ok: false, error: cmd === "frobnicate" ? "unknown verb: frobnicate" : ("WRONG VERB: " + cmd) }) + "\\n");
+    }`,
+  );
+  assert.equal(r.code, 1, "the server's ok:false drives exit 1");
+  assert.match(JSON.parse(r.out).error, /unknown verb: frobnicate/, "the client did not vet the verb; it reached the server");
+});

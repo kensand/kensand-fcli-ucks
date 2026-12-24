@@ -144,6 +144,19 @@ ${probeScope(modulePath, cfg.body, cfg.head ?? "")}
 };`
       : "",
     `const { RECORD, credsApi } = await import(${JSON.stringify(pathToFileURL(PRELUDE).href)});`,
+    // A suite-supplied in-child fixture, spliced in BEFORE the uck module import. This is
+    // required, not tidiness: a fixture server cannot live in the parent, because spawnSync
+    // freezes the parent's event loop and the child's connection would never be served. It also
+    // must set BLENDER_PORT before the import because the uck reads HOST/PORT at module load.
+    // `cfg.fixture` is `(netMod) => { … }` source that binds listen(0), records the port, and
+    // assigns process.env.BLENDER_PORT; it is awaited here so the port is set before import.
+    cfg.fixture
+      ? `{
+  const net = await import("node:net");
+  const __fx = ${cfg.fixture};
+  await __fx(net);
+}`
+      : "",
     `const { register } = await import(${JSON.stringify(pathToFileURL(modulePath).href)});`,
     "const uck = register({ registry: { creds: { credsApi } } });",
     // f's contract: `run(rest, uck.argv?.(rest) ?? { _: rest }, ctx)`. None of these ucks
