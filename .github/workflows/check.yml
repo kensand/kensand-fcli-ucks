@@ -196,8 +196,9 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
+          node test/run-all.mjs 2>&1 | tee /tmp/tests.txt
+          rc=${PIPESTATUS[0]}
+          echo "$rc" > /tmp/tests.probe.rc
           cat /tmp/tests.txt
           echo "$rc" > /tmp/tests.rc
           echo "---- root runner exit status: $rc"
