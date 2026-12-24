@@ -63,7 +63,7 @@ function childEnv(uck) {
   return env;
 }
 
-function classify(uck, runner, files) {
+function classify(tree, uck, runner, files) {
   const uckName = uckOf(uck);
   if (!runner) {
     if (files.length || uckName === null) {
@@ -75,7 +75,7 @@ function classify(uck, runner, files) {
     }
     return { status: "NO-TESTS", note: "no test/ directory", fix: `add ${path.join(uck, "test", "<name>.test.mjs")}` };
   }
-  const pre = precheckDeps({ uck, uckDir: path.join(ROOT, uck) });
+  const pre = precheckDeps({ uck, uckDir: path.join(tree, uck) });
   if (pre.state === STATE.MISSING) {
     return {
       status: "MISSING",
@@ -87,7 +87,7 @@ function classify(uck, runner, files) {
   return { status: "RUN", pre };
 }
 
-function runUck(uck, runner) {
+function runUck(tree, uck, runner) {
   // A parent `node --test test/` is already executing THIS file, which is the same
   // file test/run-tests.mjs is about to spawn. Running it again inside this run would
   // re-execute the guards, and their inject-then-restore tests would fight the
@@ -110,6 +110,12 @@ function runUck(uck, runner) {
   }
   const r = spawnSync(process.execPath, [runner], {
     stdio: ["ignore", "pipe", "pipe"],
+    // NOT `cwd: tree`. A uck's runner reaches its shared harness by RELATIVE path
+    // (`import … from "../../test/lib/run-suite.mjs"`), so the spawn must stay in the
+    // real repo or a scratch tree's copy resolves ../../test/lib inside /tmp and dies
+    // with ERR_MODULE_NOT_FOUND — a FAIL naming nothing but a module path, which is the
+    // exact shape this repo's contract forbids. --root re-roots DISCOVERY only; the
+    // copied runner still imports the real test/lib.
     cwd: ROOT,
     env: childEnv(uck),
     timeout: 900000,
@@ -190,26 +196,68 @@ function verdictFrom(uck, res) {
 }
 
 function main() {
+  // `--root <dir>` exists for test/missing-dep-contract.test.mjs, which has to prove the
+  // root runner goes RED by deleting and replacing a uck's runner. It does that on a
+  // COPY of the uck, and a copy is only observable if discovery can be pointed at it.
+  //
+  // The default is the real ROOT and nothing else reads this flag, so CI and every
+  // documented invocation are unchanged. It is an option rather than an environment
+  // variable on purpose: the guards strip inherited runner identity from their children
+  // (see the env block in runRoot) precisely because env markers leak too far, and a
+  // marker that says "the repo is over there" leaking into a child would relocate the
+  // runner's whole view of the tree.
+  //
+  // What follows `tree`, and what deliberately does not. Discovery, the dependency
+  // precheck and the test-file listing all re-root, because a flag that left any of them
+  // pointing at ROOT would report about the repo while claiming to report about the
+  // fixture. Measured before discovery was re-rooted: --root at a scratch copy whose
+  // ssh/test/run-all.mjs had been replaced by the "all suites passed" stub still printed
+  // `PASS ssh 3/3 suites, 21/21 tests` — runnerFor(ROOT, …) found the REAL runner by
+  // absolute path, so the mutation was invisible and the guard built on it would have
+  // asserted nothing at all.
+  //
+  // The spawn cwd does NOT follow the tree (see runUck): a uck's runner imports the
+  // shared harness by relative path, so it must keep resolving against the real repo.
+  // The `test` row is likewise never re-rooted, so a scratch tree cannot invent a green
+  // row for the repo's own guards. Both limits are why a scratch tree is always filtered
+  // to the single uck being mutated.
+  const argv = process.argv.slice(2);
+  let tree = ROOT;
+  const ri = argv.indexOf("--root");
+  if (ri !== -1) {
+    const arg = argv[ri + 1];
+    if (!arg) {
+      process.stderr.write("--root needs a directory. A runner that silently ignored a half-written flag would report on the repo while claiming to report on a fixture.\n");
+      process.exit(2);
+    }
+    tree = path.resolve(arg);
+    if (!fs.existsSync(tree)) {
+      process.stderr.write(`--root ${tree} does not exist. Refusing to scan a directory that is not there.\n`);
+      process.exit(2);
+    }
+    argv.splice(ri, 2);
+  }
+
   // testableDirs, not discoverUcks: the root suite must appear in its own summary.
   // A summary that can omit the guards it lives beside is exactly the "which suites
   // actually ran?" blindness issue #17 is about. Measured: the first draft of the
   // coverage test asserted a row for every uck and passed with the root suite itself
   // nowhere in the table.
-  const dirs = testableDirs(ROOT);
+  const dirs = testableDirs(tree);
   if (!dirs.length) {
     process.stderr.write("root runner: discovered zero ucks under the repo root. A runner that\nfinds nothing and exits 0 is the silent pass this repo is trying to remove; exit 1\n");
     process.exit(1);
   }
 
-  const only = process.argv.slice(2).filter((a) => !a.startsWith("-"));
-  const wantQuiet = process.argv.includes("--quiet");
+  const only = argv.filter((a) => !a.startsWith("-"));
+  const wantQuiet = argv.includes("--quiet");
 
   const rows = [];
   for (const uck of dirs) {
     if (only.length && !only.includes(uck)) continue;
-    const runner = runnerFor(ROOT, uck);
-    const files = testFilesFor(ROOT, uck);
-    const c = classify(uck, runner, files);
+    const runner = runnerFor(tree, uck);
+    const files = testFilesFor(tree, uck);
+    const c = classify(tree, uck, runner, files);
 
     if (c.status !== "RUN") {
       rows.push({ uck, ...c, tests: null });
@@ -218,7 +266,7 @@ function main() {
     }
 
     if (!wantQuiet) process.stdout.write(`\n━━━ ${uck} ${"━".repeat(Math.max(0, 56 - uck.length))}\n`);
-    const res = runUck(uck, runner);
+    const res = runUck(tree, uck, runner);
     if (!wantQuiet) process.stdout.write(res.out);
     // A suite skipped by the harness itself must never be tallied PASS: it ran zero
     // tests, and "PASS" here is exactly the claim this contract exists to protect.
