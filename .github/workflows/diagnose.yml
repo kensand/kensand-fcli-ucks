@@ -1,0 +1,26 @@
+name: diagnose
+on:
+  pull_request:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: probe the exact step-7 shape
+        run: |
+          set -x
+          export HOME=/tmp/f-ci-home
+          mkdir -p "$HOME"
+          ls -la /home/runner/work/_temp | head -20
+          node -e 'console.log(process.env.PWD, process.env.TMPDIR, require("os").tmpdir())'
+          df -h /tmp | tail -1
+          ls -ld /tmp /tmp/tests.txt 2>&1
+          echo "probe content" > /tmp/tests.txt
+          ls -ld /tmp/tests.txt; stat -c '%U:%G %a %s' /tmp/tests.txt
+          cat /tmp/tests.txt
+          echo "0" > /tmp/tests.rc
+          cat /tmp/tests.rc
