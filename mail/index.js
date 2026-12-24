@@ -1066,7 +1066,7 @@ async function cmdCheck(c) {
 export function register(_ctx) {
   return {
     name: "mail",
-    desc: `Mail over IMAPS/SMTPS at ${HOST}: folders, ls, read, send, reply, mv, del, raw IMAP; cred smtp-password (username+password)`,
+    desc: `Mail (IMAPS/SMTPS ${HOST}): folders,ls,read,send,reply,mv,del,raw IMAP; cred smtp-password (user|password)`,
     skills: [{ name: "f-mail", path: path.join(_here, "SKILL.md") }],
     about: USAGE,
     run: async (_argv, args, ctx) => {
