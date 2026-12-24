@@ -78,7 +78,9 @@ picks another one (`f kitchenowl lists`).
 
 ## Raw escape hatch
 
-Paths are relative to `/api`; the leading `/api` is added if omitted.
+The instance publishes its own route list at `/api/openapi` (78 paths in the
+version measured). Paths below are relative to `/api`; the leading `/api` is
+added if omitted.
 
 ```
 f kitchenowl GET /household
@@ -99,7 +101,7 @@ one JSON document and exits 0 even when the answer is "nothing".
 - `plan --day <0..6>`: upstream accepts a weekday int on the write path; the
   date forms above cover it and map to `cooking_date` (epoch ms, UTC midnight).
 - Recipe create/edit/delete, expenses, balances, reports, photo upload, the
- onboarding and account-management endpoints: not covered here - use
-  `f kitchenowl raw`.
+  onboarding and account-management endpoints: not covered here - list routes
+  with `f kitchenowl GET /api/openapi` and call them with `f kitchenowl raw`.
 - Live updates: upstream pushes them over socket.io, which this uck does not
   speak. Re-run the command.

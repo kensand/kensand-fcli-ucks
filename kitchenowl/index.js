@@ -768,12 +768,17 @@ export function register(_ctx) {
 
       const method = cmd.toUpperCase();
       if (/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(method)) {
-        const p = pos.find((t) => !t.startsWith("-"));
+        // The body is anything from the first token that opens a JSON document,
+        // so a shell-split `{"a":1` `}` pair still reassembles. Single-dash
+        // tokens count as body too (a split `{"item_id":-1}` breaks at the -1);
+        // only `--flag` forms are excluded.
+        const rest = pos.filter((t) => !t.startsWith("--"));
+        const p = rest.find((t) => !/^[{[]/.test(t.trim()));
+        const bodyTok = rest.findIndex((t) => /^[{[]/.test(t.trim()));
         if (!p) err(`${method} needs a path, e.g. f kitchenowl ${method} /household/1/shoppinglist`);
-        const bodyTok = pos.findIndex((t, i) => i > 0 && /^[{[]/.test(t.trim()));
         let body;
         if (bodyTok >= 0) {
-          const joined = pos.slice(bodyTok).join(" ");
+          const joined = rest.slice(bodyTok).join(" ");
  try { body = JSON.parse(joined); } catch (e) { err(`body is not valid JSON: ${e.message} - got: ${joined.slice(0, 80)}`); }
         }
         return out(await api(cred, p, { method, body }));
