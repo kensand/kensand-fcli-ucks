@@ -1744,6 +1744,34 @@ def _mk(repo, *args):
               "-c", "commit.gpgsign=false", *args)
 
 
+def _mk_raw(repo, *args):
+    """`_mk`'s identity, for the one fixture git call that is EXPECTED to fail.
+
+    `_mk` promotes any non-zero exit to SETUP-FAILED, which is right for a fixture step and wrong for a
+    merge that is supposed to conflict: the conflict IS the fixture, and its text is graded by the
+    caller. The identity is not optional even there -- git needs a committer before it will start a
+    conflicted merge -- so this is `_mk` minus the promotion, never the bare `git` helper.
+    """
+    step = "git %s (in %s)" % (" ".join(args), repo)
+    require_dir(repo, step)
+    return git(repo, "-c", "user.name=merge-cov-fixture", "-c", "user.email=fixture.invalid",
+               "-c", "commit.gpgsign=false", *args)
+
+
+def _mk_raw(repo, *args):
+    """`_mk`'s identity, for the two fixture git calls that are EXPECTED to fail.
+
+    `_mk` promotes any non-zero exit to SETUP-FAILED, which is right for a fixture step and wrong for a
+    merge that is supposed to conflict: the conflict IS the fixture, and its text is graded by the caller.
+    The identity is not optional even there -- git refuses to START a conflicted merge without a
+    committer -- so this is `_mk` minus the promotion, never the bare `git` helper.
+    """
+    step = "git %s (in %s)" % (" ".join(args), repo)
+    require_dir(repo, step)
+    return git(repo, "-c", "user.name=merge-cov-fixture", "-c", "user.email=fixture.invalid",
+               "-c", "commit.gpgsign=false", *args)
+
+
 def new_repo(root, name):
     d = os.path.join(root, name)
     require_dir(root, "git init %s" % name)
@@ -2235,20 +2263,39 @@ def _merge_resolving_both(root, d, branch, msg):
     message git staged and yields a real two-parent merge. The caller asserts two parents, so a merge
     that failed to happen cannot pass as a resolved one.
     """
-    rc, _, err = git(d, "merge", "--no-ff", "--no-edit", branch, "-m", msg)
+    # A conflicted merge commits nothing, but git refuses to START one without a committer: on a box
+    # with no `user.email` -- every GitHub runner, because actions/checkout sets no identity -- the raw
+    # call below exited 128 with "Committer identity unknown" and wrote no MERGE_HEAD. The dead operand
+    # two lines down then graded the absent ref and printed "REFUSE ... `MERGE_HEAD` does not represent
+    # a commit, refusing to invent a diff": the box's missing identity wearing the checker's own refusal
+    # clothes, which is the exact confusion SETUP-FAILED exists to make impossible. Measured on the
+    # runner, where every push failed from the moment this uck landed (item 416).
+    rc, out, err = _mk_raw(d, "merge", "--no-ff", "--no-edit", branch, "-m", msg)
     if rc == 0:
         return _head(d)
     # Conflicted: take both sides' content, in main-then-branch order, without conflict markers.
-    _, ours, _ = git(d, "show", "HEAD:%s" % CFG) if False else (rc, "", "")
+    # MERGE_HEAD exists only while git holds an UNCOMMITTED merge, so its absence means the merge never
+    # started; grading the absent ref as data is what dressed rc 128 up as a diff refusal.
+    if not os.path.exists(os.path.join(d, ".git", "MERGE_HEAD")):
+        raise SetupError("merge %s (in %s)" % (branch, d), rc,
+                         "rc %d with no MERGE_HEAD, so nothing conflicted: %s"
+                         % (rc, (err or out or "no git output").strip()[:300]))
     names = [f for _st, f in name_status(d, "HEAD", "MERGE_HEAD")] or []
     for f in names:
-        _, a, _ = git(d, "show", "HEAD:%s" % f)
-        _, b, _ = git(d, "show", "MERGE_HEAD:%s" % f)
+        a = _f(d, "show", "HEAD:%s" % f)
+        b = _f(d, "show", "MERGE_HEAD:%s" % f)
         lines = [l for l in canon(a) if l] + [l for l in canon(b) if l and l not in canon(a)]
         with open(os.path.join(d, f), "w") as fh:
             fh.write("\n".join(lines) + "\n")
-    _f(d, "add", "-A")
-    _f(d, "commit", "-q", "--no-edit")
+    # Identity on the resolution too, not just on the merge. `git commit --no-edit` on a resolved
+    # conflict needs a committer exactly like the merge did, and on a box with no `user.email` — every
+    # GitHub runner — this bare pair died at rc 128 right after a clean resolution: the merge conflicted,
+    # the files were resolved, and the COMMIT that was supposed to finish it refused. Measured on the
+    # runner as `SETUP-FAILED git commit -q --no-edit ... rc=128`, which is why merge-cov has never been
+    # green there. `git add` takes no identity, but it is in the same group: one rule for the whole
+    # resolution, no fixture step relying on the machine's config.
+    _mk(d, "add", "-A")
+    _mk(d, "commit", "-q", "--no-edit")
     return _head(d)
 
 
@@ -2894,7 +2941,12 @@ def _deletion_fixture(root, name, restore):
             raise FixtureError("main's change staged nothing: the file was already identical, so the "
                                "restored case would be indistinguishable from the landed one")
         _commit(d, "main: modify the file the PR deletes")
-    rc, out, err = git(d, "merge", "--no-ff", "--no-edit", "feat", "-m", "Merge branch 'feat'")
+    # `_mk`: a conflicted merge will not START without a committer, and rc 128 with
+    # "Committer identity unknown" is a box property, not the modify/delete conflict this fixture is
+    # built to have. The bare call made the next line's CONFLICT test the only thing standing between a
+    # missing identity and a FixtureError about the fixture's shape — which would have blamed the fixture
+    # for the runner's git config.
+    rc, out, err = _mk_raw(d, "merge", "--no-ff", "--no-edit", "feat", "-m", "Merge branch 'feat'")
     conflicted = rc != 0 and "CONFLICT" in (out + err)
     if rc != 0 and not conflicted:
         raise SetupError("merge feat", rc, (err or out).strip()[:200])
@@ -2906,9 +2958,11 @@ def _deletion_fixture(root, name, restore):
         if not conflicted:
             raise FixtureError("expected a modify/delete conflict for the restored case and got a clean "
                                "merge, so the fixture is not the restored shape")
-        _f(d, "checkout", "--ours", "--", DELETED_FILE)   # resolve by keeping main's copy
-        _f(d, "add", "--", DELETED_FILE)
-        _f(d, "commit", "-q", "--no-edit")
+        # `_mk` for the same reason as the other conflicted resolution: this commit is what turns a
+        # conflict into a merge, and it needs a committer that does not depend on the box.
+        _mk(d, "checkout", "--ours", "--", DELETED_FILE)   # resolve by keeping main's copy
+        _mk(d, "add", "--", DELETED_FILE)
+        _mk(d, "commit", "-q", "--no-edit")
     merge = _head(d)
     if arity_of(d, merge) != 2:
         raise FixtureError("the deletion fixture's merge has %d parents" % arity_of(d, merge))
