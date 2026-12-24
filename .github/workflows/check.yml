@@ -211,6 +211,12 @@ jobs:
             sleep 3
           done
           date -u +"gone %T.%N polls=$n size=$(wc -c < /tmp/tests.txt)"
+          for sig in 1 2 15 9; do
+            if kill -0 "$PID" 2>/dev/null; then kill -"$sig" "$PID" 2>/dev/null; fi
+            code=$?
+            date -u +"sent-%s %T.%N kill-rc=$code alive=$(kill -0 "$PID" 2>/dev/null && echo yes || echo no)"
+            sleep 2
+          done
           wait "$PID"; rc=$?
           date -u +"waited %T.%N rc=$rc"
           echo "---- artifact bytes: $(wc -c < /tmp/tests.txt)"
