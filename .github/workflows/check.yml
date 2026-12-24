@@ -230,11 +230,26 @@ jobs:
           # (52/59 -- new this window). Fixing merge-cov does not make step 7 record a verdict; recording
           # a verdict needs the step to survive its own last command, which is a workflow-shape question
           # (run the suites in a composite action, or split the step) rather than a shell question.
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
+          # PROBE (item 417) — ONE BIT. Wall times already say the suites did not run on the red runs:
+          # 99-132 s every time against 108-128 s on green ones, and a full suite cannot write 130 KB and
+          # exit inside 99 s on a box whose own comment budgets ~95 s for the suites alone. Two candidates
+          # fit, and this separates them: the step is KILLED during the node command, or the script is RUN
+          # TWICE by a runner-side retry. Evidence goes to /tmp/probe.txt rather than stdout: a log retry
+          # can rewrite stdout, and a second execution APPENDS to this file, which is the discriminator.
+          #   PROBE-A once, no PROBE-B   -> killed mid-command
+          #   PROBE-A twice              -> the whole script re-ran (retry restarted the step)
+          #   PROBE-A and PROBE-B        -> the command ran and finished; look at rc and the byte count
+          {
+            echo "PROBE-A pid=$$ ppid=$PPID pgid=$(ps -o pgid= -p $$ | tr -d ' ') start=$(date -u +%T.%N)"
+            ps -o pid,ppid,pgid,stat,etime,args -p "$$" "$PPID" 2>&1 | sed 's/^/  ps /'
+          } >> /tmp/probe.txt
+          node test/run-all.mjs > /tmp/tests.txt 2>&1; rc=$?
+          {
+            echo "PROBE-B rc=$rc end=$(date -u +%T.%N)"
+            echo "  artifact $(wc -c < /tmp/tests.txt) bytes"
+            ps -o pid,ppid,pgid,stat,etime,args -p "$PPID" 2>&1 | sed 's/^/  parent-now /'
+          } >> /tmp/probe.txt
           echo "$rc" > /tmp/tests.rc
-          cat /tmp/tests.txt
-          echo "---- root runner exit status: $rc"
           exit "$rc"
 
       # The guard's guard: if the step above ran zero suites it is decoration, so require
@@ -313,3 +328,16 @@ jobs:
           echo "confirmed: $ran of $considered uck suite(s) really executed"
 
       # Deps are gitignored here, so this is the only place a clean install is proven.
+
+      # PROBE ONLY (item 417): reads what step 7 left in /tmp/probe.txt. `if: always()` because the step
+      # under probe is expected to fail, and the evidence is the point of the run.
+      - name: probe report
+        if: always()
+        run: |
+          echo "==== /tmp/probe.txt ===="
+          cat /tmp/probe.txt 2>&1 || echo "PROBE FILE ABSENT - step 7's shell never reached its first line"
+          echo "==== artifacts ===="
+          ls -l /tmp/tests.txt /tmp/tests.rc /tmp/probe.txt 2>&1
+          echo "==== this step's own identity ===="
+          echo "probe-report pid=$$ ppid=$PPID pgid=$(ps -o pgid= -p $$ | tr -d ' ')"
+          ps -o pid,ppid,pgid,stat,etime,args -p "$PPID" 2>&1 | sed 's/^/  parent /'
