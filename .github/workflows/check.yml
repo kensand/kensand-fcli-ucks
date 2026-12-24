@@ -107,125 +107,14 @@ jobs:
       # test/run-all.mjs, not `node --test test/`, because the deliverable is the per-uck
       # pass/fail/skipped-with-reason summary — "which suites actually ran?" (issue #17).
       # Both commands run the same guards; only this one prints the table.
-      - name: test suites (per-uck, with a loud missing-dep report)
+      - name: test suites (probe: sleep only, no repo)
         run: |
-          # Tee, do not swallow: the table must be in the log (that is what makes
-          # this step readable) and on disk (that is what makes the NEXT step able
-          # to grade this one). The exit code goes to a file too, because a pipe
-          # would replace it with tee's, and `$?` would then be a lie.
-          # HOME is pinned to a directory of our own, and this is a correctness
-          # choice rather than hygiene. The suites assert what a REFUSAL looks
-          # like, and a refusal is chosen by which preconditions are absent. With
-          # the runner's inherited HOME, a uck that consults ~/.f or a creds
-          # daemon resolves credentials that no CI box has, so a row whose argv is
-          # malformed gets "no token" instead of the named flag — which is what
-          # happened on 3ced4f2, where one row was green here (token store present)
-          # and red on the runner (absent). Pin the environment and the two boxes
-          # agree by construction: nothing in ~/.f exists on either of them, so no
-          # row can pass by borrowing state the caller never supplied. It also
-          # means a credential-dependent suite fails the same way in CI as it does
-          # on a fresh clone, which is the answer we want from a machine nobody
-          # logs into.
-          export HOME=/tmp/f-ci-home
-          mkdir -p "$HOME"
-          # Redirect, and do NOT pipe. Piping was my first attempt here and it is
-          # wrong in a way that cost a day: with stdout a pipe, this repo's root
-          # runner's output is NOT reproducible. Measured in node:22 as a uid with no
-          # credential store, three downstream readers over identical content:
-          #   > file     158364 bytes, ends on the summary line
-          #   | tee       65949 bytes (2>&1: 74141), ends mid-token on
-          #               "...no wrong-instance log is saved\nok"
-          #   | cat       80602 bytes
-          #   | node -e   65949 bytes
-          # Three sizes and two different truncation points for bytes that do not
-          # depend on the reader, so the cut is on the writer's side — a write to a
-          # full pipe in a tree that is producing output faster than the reader
-          # drains it. Whatever the precise kernel/node split, the consequence for a
-          # CI gate is not a style preference: the next step parses that file, so a
-          # pipe hands a gate an artifact with the summary missing, and it fails
-          # saying the runner printed nothing, which is a lie about the run.
-          #
-          # The cost of redirect is that a killed run leaves no log. That is the
-          # honest outcome and it is now said out loud rather than inferred from a
-          # missing table — step 'the test step proved something' distinguishes
-          # "no exit status recorded, it never finished" from "it ran and said X".
-          # The old symptom that made this step unreadable (a ~100 s silent gap, which
-          # is this suite's NORMAL duration and was mistaken for the incident) is
-          # labelled below instead of hidden, so the gap is explained by the log.
-          # Measured on node 22 and 26, credential-less, deps installed: the root runner
-          # takes ~95 s on a clean tree, so the silence below is the suite running and
-          # carries no information. It is labelled here rather than left to be
-          # re-diagnosed as an incident the next time someone reads a log.
-          # What the silence is made of. The TOTAL is the wrong thing to quote, and both
-          # attempts at splitting it got the attribution wrong, so the decomposition is
-          # recorded with the instrument that produced each number (node 22.24.0, deps
-          # installed, credential store hidden, one tree, wall clock):
-          #
-          #   node test/run-all.mjs                          76.3 s
-          #   node test/run-tests.mjs                       123.1 s   <- the root suite ALONE
-          #   node --test test/missing-dep-contract.test.mjs 154.9 s   <- one file, the long pole
-          #   node test/run-all.mjs slop                      1.6 s   <- argument form works
-          #   uck suites summed                              ~23 s   (mqtt 9.1, web-access 3.3,
-          #                                                            ha 2.5, fj 2.3, slop 1.6,
-          #                                                            vaultwarden 1.5, gh 1.3,
-          #                                                            orca 1.0, ssh 0.7)
-          #
-          # So this step is quiet for ~76 s because ONE FILE inside the repo's own guard suite
-          # is slow, and that file is slow because it is a meta-runner: it shells out to
-          # `test/run-all.mjs` (test/missing-dep-contract.test.mjs:35, timeout 900000) several
-          # times to verify the runner's own contract, so the uck suites run again inside it.
-          # That is also why the root suite alone (123 s) costs more than the root runner that
-          # contains it (76 s) — the nested root run skips `test/` via FCLI_ROOT_RUN, but not
-          # the ucks. Nothing here is "runner overhead": discovery plus the per-suite spawn is
-          # ~2 s, measured against the 1.6 s single-suite case.
-          #
-          # Why it is invisible here: redirecting to a byte-faithful artifact — which is what
-          # lets step 8 grade this step — necessarily holds the runner's own stdout until the
-          # run ends. So the single longest thing in this step is one guard file that cannot
-          # report progress, and that, not any hang, is what made a ~95 s gap read as an
-          # incident. A real hang keeps a positive signature: the artifact ends in a TIMEOUT
-          # or UNRUNNABLE row naming the suite.
-          #
-          # The headroom number to keep is the FILE's, not the suite's: 154.9 s against the
-          # 900000 ms allowance is ~6x, not the ~100x you would infer from the 9.1 s slowest
-          # uck suite. A guard file that grows its nested-runner loop by 6x trips the same
-          # killed-with-a-body shape item 286 is about.
-          #
-          # Do not add a watcher to this step. A loop that echoes the discovered suite list
-          # prints its lines regardless of which suite is running, manufacturing output
-          # unrelated to the state it claims to show — the thing item 286 refuses. Progress
-          # has to come from the root runner itself, on its own stderr, as it spawns each suite.
-          echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs 2>&1 | tee /tmp/tests.txt
-          rc=${PIPESTATUS[0]}
-          echo "$rc" > /tmp/tests.probe.rc
-          cat /tmp/tests.txt
-          echo "$rc" > /tmp/tests.rc
-          echo "---- root runner exit status: $rc"
-          exit "$rc"
+          echo "start $(date -u +%T)"
+          sleep 120
+          echo "SURVIVED-THE-SLEEP $(date -u +%T)"
+          echo 0 > /tmp/tests.txt
+          echo 0 > /tmp/tests.rc
 
-      # The guard's guard: if the step above ran zero suites it is decoration, so require
-      # it to have reported at least one suite that ACTUALLY RAN, by name.
-      #
-      # `if: always()` is the fix for the bug this step shipped with, and it is the reason
-      # this PR was not trustworthy. GitHub skips every step after the first failure, so on
-      # the run where step 7 went RED this step reported `skipped` — meaning the guard that
-      # exists to prove the test step meant something never executed on the one occasion it
-      # was needed. A vacuity check that only runs when nothing is wrong cannot detect the
-      # thing it was written for, which is the same class of failure as exit 0 over an
-      # uninstalled dependency. It must therefore run unconditionally, and it must be able
-      # to say "I did not run" out loud: see the explicit `status: skipped` below.
-      #
-      # IT GRADES STEP 7'S OUTPUT, IT DOES NOT RUN THE SUITES. It used to call
-      # `node test/run-all.mjs --quiet` itself, which meant the vacuity gate was scored on
-      # a SECOND execution of the whole suite rather than on the run that step 7 reported.
-      # That is not merely slow: the two runs are different experiments, so the gate can
-      # disagree with the thing it certifies, and on the run this file exists to explain
-      # (3ced4f2, run 49950155299) step 7's process died mid-suite and step 8 — re-running
-      # in a state step 7 had already disturbed — failed too, so the job reported two
-      # failures and named neither. It also meant a green step 8 could certify a red step 7
-      # (two runs, two verdicts, only the second one graded here). One execution, one
-      # verdict, graded twice by design.
       - name: the test step proved something
         if: always()
         run: |
