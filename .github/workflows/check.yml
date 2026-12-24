@@ -196,8 +196,18 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          node test/run-all.mjs > /tmp/tests.txt 2>&1
+          setsid -w bash -c 'while :; do echo "hb $(date -u +%T) rss=$(awk "/VmRSS/{print}" /proc/755/status 2>/dev/null)" > /tmp/hb.log; sleep 5; done' &
+          WATCH=$!
+          echo "launcher=$$ testpid=$$ node=$(command -v node)" >> /tmp/hb.log
+          ( echo "watcher started" > /tmp/watch.txt; date -u +%T >> /tmp/watch.txt ) 
+          free -m > /tmp/mem0.txt
+          setsid -w node test/run-all.mjs > /tmp/tests.txt 2>&1
           rc=$?
+          kill $WATCH 2>/dev/null
+          echo "watcher rc-observed $rc" >> /tmp/watch.txt
+          cat /tmp/watch.txt
+          head -3 /tmp/mem0.txt
+          tail -2 /tmp/hb.log 2>/dev/null
           cat /tmp/tests.txt
           echo "$rc" > /tmp/tests.rc
           echo "---- root runner exit status: $rc"
