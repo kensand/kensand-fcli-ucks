@@ -196,18 +196,41 @@ jobs:
           # unrelated to the state it claims to show — the thing item 286 refuses. Progress
           # has to come from the root runner itself, on its own stderr, as it spawns each suite.
           echo "note: nothing prints until the root runner exits. ~76 s here is normal; ~2/3 of it is ONE guard file that re-runs the suites (see above). A hang would end in a TIMEOUT/UNRUNNABLE row naming the suite."
-          setsid -w bash -c 'while :; do echo "hb $(date -u +%T) rss=$(awk "/VmRSS/{print}" /proc/755/status 2>/dev/null)" > /tmp/hb.log; sleep 5; done' &
-          WATCH=$!
-          echo "launcher=$$ testpid=$$ node=$(command -v node)" >> /tmp/hb.log
-          ( echo "watcher started" > /tmp/watch.txt; date -u +%T >> /tmp/watch.txt ) 
-          free -m > /tmp/mem0.txt
-          setsid -w node test/run-all.mjs > /tmp/tests.txt 2>&1
-          rc=$?
-          kill $WATCH 2>/dev/null
-          echo "watcher rc-observed $rc" >> /tmp/watch.txt
-          cat /tmp/watch.txt
-          head -3 /tmp/mem0.txt
-          tail -2 /tmp/hb.log 2>/dev/null
+          # PROBE 1: is /tmp/tests.txt writable by the SAME redirect the runner uses?
+          echo "probe-before" > /tmp/tests.txt
+          stat -c 'PROBE1 %n size=%s uid=%u' /tmp/tests.txt
+          df -h /tmp | tail -1 | sed 's/^/PROBE1 df: /'
+      # The test step is the one that dies (item 417), so it is the one under probe; the step above
+      # only writes a sentinel.
+      - name: probe artifact visibility
+        run: |
+          stat -c 'PROBE2 %n size=%s uid=%u' /tmp/tests.txt 2>&1 || echo "PROBE2 /tmp/tests.txt MISSING"
+          echo "PROBE2 content: $(cat /tmp/tests.txt 2>&1)"
+          echo "PROBE2 bash=$BASH_VERSION kernel=$(uname -r)"
+      - name: probe the test step
+        # PROBE ONLY: the real step 8 runs after this and grades these artifacts.
+        if: always()
+        run: |
+          export HOME=/tmp/f-ci-home
+          mkdir -p "$HOME"
+          # PROBE 3: the runner as a BACKGROUND child, its state polled. A child the step waits on is
+          # the shape that dies unexplained (item 417).
+          { date -u +%T.%N; echo "start shell=$$"; } > /tmp/hb.log
+          node test/run-all.mjs > /tmp/tests.txt 2>&1 &
+          PID=$!
+          n=0
+          while kill -0 "$PID" 2>/dev/null; do
+            n=$((n+1))
+            { printf 'alive %s ' "$n"; ps -o pid=,stat=,rss=,etimes= -p "$PID" 2>/dev/null | tr -s " "; printf ' size=%s\n' "$(wc -c < /tmp/tests.txt)"; } >> /tmp/hb.log
+            sleep 3
+          done
+          { date -u +%T.%N; echo "child gone after $n polls, size=$(wc -c < /tmp/tests.txt)"; } >> /tmp/hb.log
+          wait "$PID"; rc=$?
+          { date -u +%T.%N; echo "wait rc=$rc"; } >> /tmp/hb.log
+          echo "==== watcher log ===="
+          cat /tmp/hb.log
+          echo "==== artifact ===="
+          wc -c /tmp/tests.txt
           cat /tmp/tests.txt
           echo "$rc" > /tmp/tests.rc
           echo "---- root runner exit status: $rc"
