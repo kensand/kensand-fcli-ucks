@@ -133,7 +133,28 @@ test("the root command is satisfiable and prints a verdict for every uck", () =>
   // "I can always tell which suites actually ran", so the assertion is about
   // COVERAGE of the summary, not about its exit code: every discovered uck must be a
   // row, because an absent row is indistinguishable from a suite silently skipped.
-  const r = runRoot(["--quiet"]);
+  //
+  // The dirs are named EXPLICITLY, and that is what makes this a legal nested run.
+  // run-all.mjs refuses an UNFILTERED nested root run (exit 2, before the
+  // `suites that ACTUALLY RAN` line this guard asserts on): a nested root run has no
+  // `test` row — the guards are already running above it — and an unfiltered tally
+  // that swept 19 of 20 dirs while calling itself a census is what it forbids. CI
+  // run 51700521380 proved the refusal is a real exit-2: this guard's `--quiet` came
+  // back with the whole 20-row summary, then the refusal, and the `must state how
+  // many suites really ran` assertion failed on the missing line.
+  //
+  // Naming the dirs is not a bypass. `only` is the argv's non-dash tokens, and the
+  // loop over `testableDirs(tree)` keeps a row only when `only.includes(uck)`, so
+  // passing exactly `expectedDirs` (computed below, and read from the same
+  // testableDirs) yields the SAME 20 rows in the SAME order — the census is no less
+  // complete than the unfiltered run it replaces. `test` is one of them, and it is
+  // still emitted as a row: runUck() takes the self-skip branch (FCLI_NESTED_ROOT is
+  // inherited; the strip list drops runner identity, not nesting), returns
+  // selfSkipped, and run-all.mjs tallies that SKIPPED rather than PASS. Note the
+  // refusal counts only non-dash tokens, so even `--quiet test` would satisfy it; the
+  // full list is passed instead because the assertion below is about ALL twenty.
+  const expectedDirs = testableDirs(ROOT);
+  const r = runRoot(["--quiet", ...expectedDirs]);
   const out = r.stdout + r.stderr;
   assert.match(out, /PER-UCK SUMMARY/, "must print a per-uck summary");
   assert.match(out, /suites that ACTUALLY RAN: \d+/, "must state how many suites really ran");
@@ -154,7 +175,8 @@ test("the root command is satisfiable and prints a verdict for every uck", () =>
   // discoverUcks() here demanded 16 and got 17, because test/ holds tests and is
   // legitimately not a uck — the same uck-vs-directory confusion that made the first
   // draft assert a NO-TESTS row for test/ and hunt its guards in test/test/.
-  const expectedDirs = testableDirs(ROOT);
+  // `expectedDirs` is the same list handed to the runner above, so the census
+  // denominator and the args the runner was given can never drift apart.
   const total = [...tally[0].matchAll(/=(\d+)/g)].reduce((n, m) => n + Number(m[1]), 0);
   assert.equal(total, expectedDirs.length, `tally must account for all ${expectedDirs.length} testable dirs, counted ${total}`);
 });
@@ -188,8 +210,9 @@ test("a green root run reports TEST COUNTS, not just the word 'PASS'", () => {
   // same shallow clone.
   //
   // The census half of the claim ("every discovered uck has a ROW") lives in the guard
-  // above, which runs the whole tree once, unfiltered, where that cost is what the
-  // assertion actually needs.
+  // above, which runs every testable dir once — named explicitly, because an
+  // unfiltered nested root run is refused — where that cost is what the assertion
+  // actually needs.
   const r = runRoot(["--quiet", "ssh"]);
   const out = r.stdout + r.stderr;
   let passRows = 0;
