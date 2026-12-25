@@ -53,7 +53,7 @@ const USAGE =
   "  item [ls|new|show|set|done|cancel|comment]\n" +
   "                               ls [--all] [--status <s>] [--bot <n>]\n" +
   "                               new --title <t> [--done-means <t>] [--description <md>]\n" +
-  "                               show <n> · set <n> ... · done <n> · cancel <n> --reason <t>\n" +
+  "                               show <n> · set <n> ... · done <n> · cancel <n> --reason <t>|--reason-file <path>\n" +
   "                               comment <n> --text <t>\n" +
   "  work [ls] [--bot <n>]        work a bot started: state, PR, age, source\n" +
   "  worker <start|send|list> ... passthrough to `orca orchestration ...`\n" +
@@ -191,7 +191,13 @@ function needResult(r, what) {
 // it, so it consumed a value token the caller had not offered to us. Kept in
 // sync by orca/test/value-flags.test.mjs, which derives the set from this file's
 // own call sites and checks every advertised `--flag <value>` in USAGE against it.
-const OUR_VALUE_FLAGS = new Set(["bot", "status", "limit", "after", "since", "offer", "workspace", "reason"]);
+// `reason` is NO LONGER read through a.value(): the cancel guard now decides on the
+// raw token stream (flagValue), because a.value() cannot tell `--reason ''` (present,
+// empty) from absent and cannot see the inline `--reason=` form at all. A set member
+// nothing reads still consumes a value token the caller did not offer us, so `reason`
+// is gone from here — and so is its sibling `--reason-file`, which the cancel path
+// forwards VERBATIM (never consumed). Both are kept in sync by value-flags.test.mjs.
+const OUR_VALUE_FLAGS = new Set(["bot", "status", "limit", "after", "since", "offer", "workspace"]);
 function parse(tokens) {
   const vals = {};
   const seen = new Set();
@@ -274,6 +280,44 @@ function flagHasValue(tokens, name) {
     }
   }
   return false;
+}
+// The value a flag ACTUALLY carries on the raw token stream, and whether it carries
+// a NON-EMPTY one. flagHasValue() above answers "did a value token follow?" — which
+// is true for `--reason ''` (the shell hands us an empty argv element) and for the
+// inline `--reason=`? No: inline `--reason=` has length == inline, so flagHasValue is
+// false there — but a plain `--reason ''` IS a value token, so flagHasValue says yes
+// and the empty string sails through to the CLI.
+//
+// Measured on orca 1.4.299: the CLI's value reader accepts "" as SUCCESS and ships
+// `reason: ""`; the server rejects it two layers later with "Canceling needs a
+// reason: --reason '...'" — naming the flag the caller just passed. Empty stdin via
+// `--reason-file /dev/stdin` behaves the same. Both are the same boundary: an EMPTY
+// value is not a reason. `--reason ' '` (whitespace) is NOT rejected by upstream (it
+// clears flag parsing and reaches the auth wall), so only a truly empty value is.
+// Return: { given: bool (the flag token appeared), text: string|undefined (its value
+// as argv carries it, inline `=` form included), nonEmpty: bool (given AND text !== "").
+function flagValue(tokens, name) {
+  const long = `--${name}`;
+  const inline = `${long}=`;
+  let given = false;
+  let text;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === long) {
+      given = true;
+      const next = tokens[i + 1];
+      if (next !== undefined && !(next.startsWith("--") && next.length > 2)) {
+        text = next;
+      } else {
+        text = undefined;
+      }
+    } else if (t.startsWith(inline)) {
+      given = true;
+      // `--reason=` is the inline EMPTY form: text === "" -> not a reason.
+      text = t.slice(inline.length);
+    }
+  }
+  return { given, text, nonEmpty: given && text !== undefined && text !== "" };
 }
 // `--json` means "give me the payload". cap() already folded an envelope error
 // into one `f orca: ` line. What it captured is the CLI's own `result` object, so
@@ -581,8 +625,57 @@ function cmdItem(a, rest, tokens) {
   }
   if (sub === "cancel") {
     if (!rest[1]) usageErr("item cancel needs <n>");
-    if (!a.value("reason")) usageErr("item cancel needs --reason <text> (the CLI requires it too)");
-    raw(["bot", "item", "cancel", ...tokens.slice(1)]);
+    // A REASON IS ONE OF TWO THINGS: `--reason <text>` or `--reason-file <path>`.
+    // Measured on orca 1.4.299, the CLI's own rules (reached before the auth wall):
+    //   --reason 'x'                       accepted
+    //   --reason ' ' (whitespace)          accepted
+    //   --reason ''                        REJECTED at the server: "Canceling needs a reason"
+    //   --reason=                          REJECTED at the server, same message
+    //   --reason (no value token)          "--reason requires a value; it was passed with none."
+    //   --reason-file <non-empty file>     accepted
+    //   --reason-file <empty file>         REJECTED at the server, same message as --reason ''
+    //   --reason-file (no value token)     "--reason-file requires a value; it was passed with none."
+    //   --reason x --reason-file f         "Use either --reason or --reason-file, not both"
+    //
+    // The old guard was `if (!a.value("reason"))` — it knew only --reason, so a
+    // CORRECT `--reason-file /path` call was refused by this uck (exit 2, no argv),
+    // and `--reason ''` got the same "needs --reason" message blaming a flag the
+    // caller HAD passed. Both are the boundary this guard owns:
+    //   - BOTH flags present: forward verbatim; the CLI's "not both" refusal (exit 1)
+    //     is the right layer. (Only reject here if the pair is also empty — the
+    //     CLI still names the pair, so forwarding keeps its message.)
+    //   - --reason given: it must carry a NON-EMPTY value; empty or valueless is a
+    //     usage error (exit 2) naming --reason, so the caller is never sent to a
+    //     server message that says "...--reason '...'" after they passed it.
+    //   - --reason-file given: it is forwarded; the CONTENT lives in the file, so
+    //     whether the file is empty is the CLI/server's call (measured: an empty
+    //     file is rejected upstream with the same "Canceling needs a reason"). We
+    //     do not read the file here — forwarding is the back-compat contract, and a
+    //     file that changes between check and forward is not ours to own.
+    //   - NEITHER given: usage error (exit 2), as before.
+    // Nothing is added to OUR_VALUE_FLAGS for reason-file: it is forwarded verbatim
+    // and must not have its value token consumed/rewritten by parse().
+    const reason = flagValue(tokens.slice(1), "reason");
+    const reasonFile = flagValue(tokens.slice(1), "reason-file");
+    if (reason.given && reasonFile.given) {
+      // Both supplied: upstream owns the conflict. Forward so its one-line refusal
+      // survives, exactly as the old code did when a.value("reason") was set.
+      raw(["bot", "item", "cancel", ...tokens.slice(1)]);
+      return;
+    }
+    if (reason.given) {
+      if (!reason.nonEmpty) usageErr("item cancel needs --reason with a non-empty value, not '' (or use --reason-file <path>)");
+      raw(["bot", "item", "cancel", ...tokens.slice(1)]);
+      return;
+    }
+    if (reasonFile.given) {
+      // Forward verbatim; an empty --reason-file value token (a bare flag) is
+      // forwarded too — the CLI's own "--reason-file requires a value; it was passed
+      // with none." is the measured message and names the right flag.
+      raw(["bot", "item", "cancel", ...tokens.slice(1)]);
+      return;
+    }
+    usageErr("item cancel needs --reason <text> or --reason-file <path> (the CLI requires one)");
     return;
   }
   if (sub === "comment" || sub === "set" || sub === "link" || sub === "reassign") {
