@@ -964,6 +964,62 @@ async function tryCachedSession(api) {
 /* ------------------------------------------------------- item resolution */
 
 /**
+ * Split a cred name into its lookup key and the field to read from the item.
+ *
+ * Two equivalent spellings, both flat strings (no json):
+ *
+ *   <field>:<key>        username:github.com   password:My Item   field:scope:My Item
+ *   <key>::<field>       github.com::username  My Item::field:scope
+ *
+ * Rules, in the order they are applied:
+ *
+ * 1. The `::` suffix is parsed first. It is the legacy form and it WINS:
+ *    `username:github.com::totp` reads TOTP from the item named `username:github.com`
+ *    (the rest is the key, verbatim); a prefix is never added on top of a suffix.
+ *
+ * 2. Otherwise a prefix is recognised ONLY when the text before the first ':' is one
+ *    of FIELD_PREFIXES / 'field' AND the remainder is non-empty. That is the whole
+ *    test — it does not consult the vault. So an item literally named
+ *    `username:something` cannot be reached as a bare name; pin it with the suffix
+ *    form (`username:something::password`) or a map entry. A word that is NOT a field
+ *    word (`login:foo`, `https://x`) is not a prefix and stays part of the key.
+ *
+ * 3. `field:<name>:<key>`: the field name is everything between `field:` and the
+ *    LAST ':' of the string, the key is what follows that colon. A custom field name
+ *    containing ':' is therefore not expressible unambiguously in the prefix form
+ *    (`field:a:b:key` reads field `a:b` from key `key`, so a field literally named
+ *    `a` on an item named `b:key` cannot be spelled this way); reach it with the
+ *    suffix form (`<key>::field:a:b`) or a map target.
+ *
+ * 4. Case: the field word is matched case-insensitively (the item lookup lowercases
+ *    anyway); it is normalised to lower case. The key is returned trimmed, original case.
+ */
+const FIELD_PREFIXES = new Set(["username", "password", "totp", "note", "uri"]);
+
+function splitCredName(wanted) {
+  const s = String(wanted ?? "").trim();
+  const dd = s.indexOf("::");
+  if (dd >= 0) {
+    const suffix = s.slice(dd + 2).trim();
+    const key = s.slice(0, dd).trim();
+    return suffix ? { key, suffix } : { key: s, suffix: undefined };
+  }
+  const c = s.indexOf(":");
+  if (c > 0) {
+    const word = s.slice(0, c).trim().toLowerCase();
+    const rest = s.slice(c + 1).trim();
+    if (rest && FIELD_PREFIXES.has(word)) return { key: rest, suffix: word };
+    if (rest && word === "field") {
+      const last = rest.lastIndexOf(":");
+      const fname = last > 0 ? rest.slice(0, last).trim() : "";
+      const target = last > 0 ? rest.slice(last + 1).trim() : "";
+      if (fname && target) return { key: target, suffix: `field:${fname}` };
+    }
+  }
+  return { key: s, suffix: undefined };
+}
+
+/**
  * Find the vault item (+field) that answers cred `name`.
  *
  * Priority: explicit map → exact item name → unique uri host match. Anything
@@ -973,13 +1029,9 @@ async function tryCachedSession(api) {
  */
 function findValue(name, items, cfg, { suffix } = {}) {
   const wanted = String(name).trim();
-  let selector = null;
-  let key = wanted;
-  if (wanted.includes("::")) {
-    const i = wanted.indexOf("::");
-    key = wanted.slice(0, i).trim();
-    suffix = wanted.slice(i + 2).trim() || suffix;
-  }
+  const p = splitCredName(wanted);
+  const key = p.key;
+  suffix = p.suffix ?? suffix;
   const lc = key.toLowerCase();
 
   // 1. explicit map. The target may be an item NAME or an item ID; ids are
@@ -987,7 +1039,11 @@ function findValue(name, items, cfg, { suffix } = {}) {
   const mapped = Object.entries(cfg.map ?? {}).find(([k]) => k.toLowerCase() === lc);
   if (mapped) {
     const sel = String(mapped[1]);
-    const [itemName, field] = sel.includes("::") ? [sel.slice(0, sel.indexOf("::")), sel.slice(sel.indexOf("::") + 2)] : [sel, undefined];
+    // The target may carry its own `::field` (the fallback when the cred name asks
+    // for none). A FIELD PREFIX on the cred name replaces it: `password:gh-pinned`
+    // reads the password even when the map target pinned `::username`.
+    const [itemName, targetField] = sel.includes("::") ? [sel.slice(0, sel.indexOf("::")), sel.slice(sel.indexOf("::") + 2)] : [sel, undefined];
+    const field = suffix ?? targetField;
     const want = itemName.trim().toLowerCase();
     const byId = items.filter((i) => i.id.toLowerCase() === want);
     const hits = byId.length ? byId : items.filter((i) => i.name.trim().toLowerCase() === want);
@@ -1172,7 +1228,12 @@ const USAGE =
 
   "\n" +
   "name forms: 'github.com'  'Item Name'  'Item Name::username'  '<cred>::totp'\n" +
+  "            or the same field as a prefix: 'username:github.com'  'totp:My Item'\n" +
+  "            'field:<fieldname>:<name>'  (a '::' suffix wins over a prefix)\n" +
   "fields:     password (default) | username | totp | note | uri | field:<name>\n" +
+  "            one flat value per name; ambiguity is still an error, a missing\n" +
+  "            field is an error naming what the item has, and mirrors are keyed\n" +
+  "            by the full cred name (mirror:username:github.com)\n" +
   "\n" +
   "as a credential provider: `f creds get <name>` falls through to this uck on a\n" +
   "local miss and mirrors the answer as mirror:<name> for " + MIRROR_TTL_SEC / 60 + "m.\n" +
@@ -1852,6 +1913,8 @@ export function extractSsoServerError(input) {
     "  no browser header can.",
   ].join("\n");
 }
+
+export { findValue, splitCredName };
 
 export function extractSsoCode(input) {
   let t = input.trim().replace(/^["'<`]+|["'`>]+$/g, "");

@@ -146,8 +146,39 @@ stderr, so a bare read leaves stdout empty. `f creds has X` (or `list --search X
 you test existence. With `--secrets` you get the value and nothing else.
 
 Name forms: an item **name** (`My Item`), an item **id**, a **host** from an
-item's URIs (`github.com`), or a **map key** (see below). Append `::field` for
-anything but the password — `username`, `totp`, `note`, `uri`, `field:<name>`.
+item's URIs (`github.com`), or a **map key** (see below). A cred name resolves the
+item's **password** unless it names another field — `username`, `password`, `totp`,
+`note`, `uri`, or `field:<name>` (a custom item field) — in two equivalent spellings:
+
+```
+f creds get github.com                  # password (default)
+f creds get github.com::username        # suffix form
+f creds get username:github.com         # prefix form — same value, same lookup
+f creds get 'field:scope:My Item'       # custom field, prefix form
+f creds get 'My Item::field:scope'      # custom field, suffix form
+```
+
+The prefix works on every lookup form — map key, item name, item id, uri host — and
+produces one flat string value; there is no json/structured output.
+
+How the name is split:
+
+1. `::` is parsed first and **wins**: `username:github.com::totp` is "item named
+   `username:github.com`, totp field" — never a prefix and a suffix together.
+2. A prefix counts only when the text before the first `:` is a field word and the
+   rest is non-empty (lexical — the vault is not consulted). An item literally named
+   `username:something` is therefore not reachable as a bare name: use
+   `username:something::password` or a map entry. `login:foo`, `github.com:8443` and
+   `https://x` are not prefixes.
+3. `field:<fieldname>:<name>` splits at the **last** `:`; a field name containing `:`
+   is ambiguous with the separator — use `<name>::field:a:b` or a map target.
+4. A prefix on the cred name overrides a map target's own `::field`.
+
+Ambiguity is unchanged (still an error, never a coin flip); an unknown name is still
+a clean miss; an item that exists but lacks the requested field is an unknown-field
+error naming what the item **has** — never null, so `f creds` cannot negative-cache it.
+Mirrors are keyed by the cred name as asked: `mirror:username:github.com` is stored
+separately from `mirror:github.com`.
 
 Host names are the reason `f creds get github.com` works without any map entry:
 the URIs attached to a vault item are harvested as candidate names.

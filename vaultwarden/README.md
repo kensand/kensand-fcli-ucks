@@ -108,8 +108,49 @@ f vaultwarden list                # every item + the cred names each can answer
 **Name forms:** an item **name** (`My Item`), an item **id**, a **host** from an item's
 URIs (`github.com`), or a **map key**.
 
-**Fields:** append `::field` for anything but the password — `username`, `totp`,
-`note`, `uri`, `field:<name>`.
+**Fields:** a cred name resolves the item's **password** unless it names another field,
+in two equivalent spellings — a **prefix** or a **`::` suffix**:
+
+```bash
+f creds get github.com                  # the password (default)
+f creds get github.com::username        # suffix form
+f creds get username:github.com         # prefix form — same value, same item lookup
+f creds get 'field:scope:My Item'       # custom field (prefix form)
+f creds get 'My Item::field:scope'      # custom field (suffix form)
+```
+
+Fields: `username`, `password`, `totp`, `note`, `uri`, `field:<name>` (a custom item
+field, matched case-insensitively by its stored name). `password` is the default in
+both spellings. There is no structured/json output: every cred name maps to one flat
+string value, and the prefix simply selects *which* string.
+
+Every lookup form takes a prefix exactly as it takes a suffix: a map key
+(`totp:gh-work`), an exact item name, an item id, or a uri host.
+
+**Precedence rules (how the name is split):**
+
+1. `::` is parsed first and **wins**: `username:github.com::totp` means "the item named
+   `username:github.com`, TOTP field" — a suffix is never combined with a prefix.
+2. A prefix is recognised only when the text before the first `:` is one of the field
+   words above (`field` included) and what follows is non-empty — purely lexical, it
+   does not look in the vault. So an item literally named `username:something` is not
+   reachable as a bare name; read it with the suffix form
+   (`username:something::password`) or pin it with a map entry. A word that is not a
+   field word (`login:foo`, `https://x`, `github.com:8443`) is not a prefix and stays
+   part of the lookup key.
+3. `field:<fieldname>:<name>` splits at the **last** `:`: `<fieldname>` is everything
+   between `field:` and that colon, `<name>` is the lookup key. A custom field name
+   that itself contains `:` is therefore ambiguous with the separator — reach it with
+   the suffix form (`<name>::field:a:b`) or a map target.
+4. A field word is matched case-insensitively; a prefix on the cred name overrides a
+   map target's own `::field` (the target's field is the fallback when the name asks
+   for none).
+
+**What a prefix does not change:** ambiguity is still an error (two items on one host
+or one name refuse rather than picking), an unknown name is still a clean miss (so the
+negative cache may hold it), and a name that resolves to an item **missing** that
+field is an unknown-field error listing what the item *does* have — never a null, so
+`f creds` cannot cache a negative for a field the item might gain later.
 
 Host names are why `f creds get github.com` works with no configuration at all: the
 URIs attached to a vault item are harvested as candidate names.
@@ -134,7 +175,9 @@ ambiguous is reported, never resolved by "first match".
 ## Mirrors, TTL, staleness
 
 A vault hit is stored as `mirror:<name>`, so repeat reads are fast and keep working
-with the vault unreachable.
+with the vault unreachable — and the mirror key is the **cred name as asked**, prefix
+included: `mirror:username:github.com` and `mirror:github.com` are cached separately
+(each mirrors only the one field's value).
 
 | knob | default |
 |---|---|
