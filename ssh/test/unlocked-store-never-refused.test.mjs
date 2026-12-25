@@ -40,6 +40,7 @@ import {
   writeClosedLockfile,
   childDaemon,
   writeNoLockfile,
+  stubFCredsStatus,
 } from "./fixtures/store.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -112,8 +113,17 @@ function mutantPath(name) {
 /**
  * Run one `f ssh` command the way the published harness does, in a child whose HOME
  * is `home` before the import. `daemonSource` starts the store inside that child.
+ *
+ * `credsVerdict` is what the stub `f creds status` answers for the no-credsApi
+ * path (that is the shipped harness shape: ctx.registry.creds is the uck record
+ * with no credsApi, so ssh must ask the creds uck itself rather than read the
+ * lockfile). Default "unlocked" — the store the fixture just made live — except a
+ * `writeClosedLockfile` fixture, where it prints "locked".
  */
-function runUck({ home, argv, module = MODULE, daemonSource = null, credsApi = null, env = {} }) {
+function runUck({ home, argv, module = MODULE, daemonSource = null, credsApi = null, credsVerdict = "unlocked", env = {} }) {
+  // The no-credsApi path shells `f creds status`; give it a stub so nothing real
+  // is asked and no lockfile is peeked anywhere.
+  const stub = credsApi ? null : stubFCredsStatus(home, credsVerdict);
   const script = [
     daemonSource ? `await (${daemonSource})();` : "",
     `const { register } = await import(${JSON.stringify(pathToFileURL(module).href)});`,
@@ -130,7 +140,7 @@ function runUck({ home, argv, module = MODULE, daemonSource = null, credsApi = n
   ].filter(Boolean).join("\n");
   return spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     encoding: "utf8",
-    env: { ...process.env, HOME: home, ...env,
+    env: { ...process.env, HOME: home, ...(stub ? { FCLI_BIN: stub } : {}), ...env,
       // The scratch HOME moves F=$HOME/.f, but NOT os.homedir(): ~/.ssh/f-ssh is
       // where the uck's own long-lived agent socket lives. A child allowed to look
       // there could load a key into the OPERATOR's agent from a fake key, so point
@@ -281,7 +291,8 @@ test("a GENUINELY locked store still refuses — the fix did not delete the guar
   try {
     writeClosedLockfile(home); // lockfile names a pid that is not running
     for (const argv of KEY_COMMANDS) {
-      const r = runUck({ home, argv });
+      // creds itself says locked: the stub is what creds' own status would print.
+      const r = runUck({ home, argv, credsVerdict: "locked" });
       assert.notEqual(r.status, 0, `f ssh ${argv.join(" ")} must fail when the store is shut`);
       assert.match(
         r.stderr ?? "",
@@ -289,6 +300,53 @@ test("a GENUINELY locked store still refuses — the fix did not delete the guar
         `f ssh ${argv.join(" ")} must still refuse a closed store:\n${r.stderr}`,
       );
     }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a real TTL expiry is refused even with a lockfile that still names a live pid", () => {
+  // A TTL unlock that has run out: creds' own verdict is `locked`. The old
+  // lockfile arithmetic also said locked here, but for the wrong reason — it
+  // returned null for a permanent unlock too. Here creds is the one that decides,
+  // so the refusal follows the TTL expiry and NOT a lockfile guess.
+  const home = tempHome();
+  try {
+    const { lockfile } = writeTtlLockfile(home, 1); // a 1s ttl
+    const daemon = childDaemon(lockfile.socket, { ssh: PEM });
+    for (const argv of KEY_COMMANDS) {
+      const r = runUck({ home, argv, daemonSource: daemon, credsVerdict: "locked" });
+      assert.notEqual(r.status, 0, `f ssh ${argv.join(" ")} must fail on a TTL-expired store`);
+      assert.match(r.stderr ?? "", /creds store is locked/, `must name the lock:\n${r.stderr}`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("PERMANENT unlock via credsApi.resolveCred resolves the key (v3 creds interface)", () => {
+  // The installed creds uck exposes resolveCred (version 3); the published `f`
+  // hands credsApi through ctx.registry.creds. A permanent unlock is
+  // {unlocked:true, permanent:true}, and resolveCred answers the key. ssh must
+  // branch on its verdict, never on a lockfile read.
+  const home = tempHome();
+  try {
+    const { lockfile } = writePermanentLockfile(home);
+    const daemon = childDaemon(lockfile.socket, {}); // no box value: credsApi answers
+    const r = runUck({
+      home,
+      argv: ["status"],
+      daemonSource: daemon,
+      credsApi: `async () => ({
+        status: async () => ({ unlocked: true, permanent: true, remainingMs: 1 }),
+        resolveCred: async ({ names }) => names[0] === "ssh"
+          ? { token: ${JSON.stringify(PEM)}, src: "creds:ssh" }
+          : { token: null, reason: "missing" },
+      })`,
+    });
+    assert.equal(field(r, "creds"), "unlocked", `permanent unlock must read unlocked:\n${r.stdout}${r.stderr}`);
+    assert.equal(field(r, "key"), "creds:ssh", `resolveCred must supply the key:\n${r.stdout}${r.stderr}`);
+    assert.equal(field(r, "key.type"), "unencrypted");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

@@ -127,6 +127,34 @@ export function childDaemon(socketPath, values, opts = {}) {
 }
 
 /**
+ * A stub `f` that answers `creds status` the way the real creds uck does (the
+ * literal word `unlocked` / `locked` first on stdout). This is the ONLY thing the
+ * no-credsApi path (`f` hands ctx.registry = the ucks map, no credsApi) should be
+ * asked: ssh asks creds, never the lockfile.
+ *
+ * Returns the path to the stub; callers pass it as FCLI_BIN so nothing real is run.
+ */
+export function stubFCredsStatus(home, statusLine) {
+  const dir = path.join(home, "bin");
+  fs.mkdirSync(dir, { recursive: true });
+  const bin = path.join(dir, "f");
+  fs.writeFileSync(
+    bin,
+    [
+      "#!/bin/sh",
+      // `creds status` -> the stubbed verdict; anything else -> the real failure.
+      'if [ "$1" = creds ] && [ "$2" = status ]; then',
+      `  printf '%s\\n' ${JSON.stringify(statusLine)}; exit 0`,
+      "fi",
+      "exit 1",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+/**
  * Remove the lockfile, leaving the store's conventional socket path.
  *
  * With a lockfile present, "socket from creds' answer" and "socket from the

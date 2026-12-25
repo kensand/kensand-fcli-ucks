@@ -109,21 +109,27 @@ resolved through the credential-provider ladder.
   unreadable key is a store problem, never an ssh one. When creds itself reports the
   store open but no read answered, the refusal sends you to `f creds status` instead
   of repeating an unlock that already returned "already unlocked".
-- **The lockfile is not an oracle about open vs locked** (CONTRACT C0). Ask creds;
-  `~/.f/.creds-daemon` only says *which socket* to talk to. `f creds unlock
-  --permanent` writes it with `"ttl":null`, so any `start + ttl*1000 > now` check is
-  NaN and reports a healthy store as locked — this exact arithmetic broke `f ssh`,
-  `f gh`, `f ha` and `f mqtt` in turn. `credsUnlocked()` is a fallback for when there
-  is no credsApi to ask, never a veto on an answer creds already gave.
+- **The lockfile is not an oracle about open vs locked** (CONTRACT C0). `f ssh`
+  does not read `~/.f/.creds-daemon` at all: "unlocked" is creds' decision. Ask
+  creds — `credsApi.status()` / `credsApi.resolveCred` when the harness hands one
+  in, or `f creds status` when it does not. `f creds unlock --permanent` stores
+  `{"ttl":null,"permanent":true}`, and the old `start + ttl*1000 > now` check
+  evaluated `null*1000` to `0`, i.e. "expired at t=0" — reporting a live,
+  permanently-open store as `creds locked` right beside `f creds status` saying
+  `unlocked (permanent)`. If ssh and creds ever disagree again, the bug is that
+  something started reading the lockfile again; grep for `.creds-daemon` and
+  delete the reader, do not add a second one. The same rule holds for `f gh`,
+  `f ha` and `f mqtt`.
 - **A PEM needs its trailing newline.** `printf '%s' "$KEY" | ssh-add -` fails with
   `invalid format` on OpenSSH 10.6. The creds daemon trims stored values, so the uck
   re-adds it (`normalizePem`). Hand-copying a key out of the store will bite you here.
 - **The creds daemon answers one JSON line with NO trailing newline**, then closes.
   Read until end-of-stream, not until `\n`, or every lookup burns your whole timeout.
 - **The current published `f` gives ucks `ctx = { fVersion, ucks, self }` — no
-  `registry`.** So `ctx.registry.creds.credsApi` is always null, which is why
-  `f ha`/`f fj` quietly miss their creds. This uck talks to the daemon socket
-  directly and does not depend on that handoff.
+  `registry`.** So `ctx.registry.creds.credsApi` is always null. This uck asks
+  creds directly then: the key by the daemon socket where it can, and the
+  open-vs-locked question by `f creds status` (creds' own answer) — never the
+  lockfile, which says nothing about whether a session is permanent.
 - **`f ssh setup` writes plaintext key material** to `~/.ssh/f-ssh/id_ed25519`. If you
   do not want that, use `f ssh load` / `f ssh agent` / the wrapper instead.
 - **`f up` resets buckets to their remote**, so unpushed uck edits here are lost.
