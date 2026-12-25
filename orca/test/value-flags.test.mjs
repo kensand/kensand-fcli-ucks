@@ -152,7 +152,7 @@ const READ_FORWARDED_EXCEPTIONS = new Set([
 // `item new --description`. `title` used to appear in BOTH sets, which was precisely
 // the finding (forwardable, yet read by a reshape); the guard no longer reads it, so
 // it now belongs to this set alone.
-const FORWARDED_VERBATIM = new Set(["title", "done-means", "description", "text"]);
+const FORWARDED_VERBATIM = new Set(["title", "done-means", "description", "text", "reason", "reason-file"]);
 
 test("every value flag a reshaped verb reads is consumable", () => {
   const missing = [...new Set(readByGuard)]

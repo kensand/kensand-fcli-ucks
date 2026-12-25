@@ -182,7 +182,12 @@ patterns they document, so a raw-file scan reads a paragraph about a defect as a
 
 ## Orca CLI quirks worth knowing (all measured)
 
-- `bot item cancel` requires `--reason`; `bot item set --comment` only applies **with** `--status`
+- `bot item cancel` requires a reason: `--reason <text>` OR `--reason-file <path>` (one of the two;
+  both at once is refused with "Use either --reason or --reason-file, not both"). An EMPTY `--reason ''`
+  or `--reason=` is rejected by the server with "Canceling needs a reason: --reason '...'" naming the
+  flag you just passed — so `f orca` refuses it itself (exit 2) before forwarding. `--reason-file` is
+  forwarded verbatim; an empty file is rejected upstream with the same message. `--reason ' '`
+  (whitespace) counts as a value upstream. `bot item set --comment` only applies **with** `--status`
   (to comment alone, use `bot item comment`).
 - `orca automations create` has **no `--prompt-file`** (unlike `bot reply --text-file`): long prompts
   go in as `--prompt "$(cat file)"`.
