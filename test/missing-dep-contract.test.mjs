@@ -19,6 +19,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { formatPrecheck, importCatchBoundaries, installHint, isResolved, parseTap, precheckDeps } from "./lib/missing-deps.mjs";
 import { discoverUcks, runnerFor, testFilesFor, testableDirs, ucksWithLooseTests } from "./lib/ucks.mjs";
+import { BUDGET } from "./run-all.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, "..");
@@ -56,7 +57,13 @@ const runRoot = (args = []) => {
   const r = spawnSync(process.execPath, [path.join(ROOT, "test", "run-all.mjs"), ...args], {
     cwd: ROOT,
     encoding: "utf8",
-    timeout: 900000,
+    // From the ladder in run-all.mjs, NOT a number local to this file: this spawn is the
+    // nested root run, and it has to finish INSIDE the row that contains it. A 900000
+    // here was 1.5x the 600 s `test` row, so the parent killed the guard file first and
+    // reported `TIMEOUT test killed by SIGTERM` with no TAP — the exact CI shape item 424
+    // is about. NESTED_ROOT_BUDGET (300 s) is the innermost rung and fits.
+    timeout: BUDGET.NESTED_ROOT_BUDGET,
+    maxBuffer: 1 << 26,
     env: (() => {
       const e = { ...process.env };
       for (const k of ["NODE_TEST_CONTEXT", "NODE_TEST_WORKER_ID", "NODE_TEST_REPORTER", "FCLI_ROOT_RUN", "FCLI_SELF_TEST"]) delete e[k];
@@ -163,14 +170,27 @@ test("a green root run reports TEST COUNTS, not just the word 'PASS'", () => {
   // every row is established by any row — it is not bought by running all twenty.
   // Unfiltered, this one guard spawns a complete root run (~10 uck suites + the root
   // guards) and contributes ~200 s to the file's wall time, which is the resource the
-  // next comment says is short. `slop` is the filter: dependency-free, so it cannot be
-  // MISSING on a box that skipped an install, and green on a bare clone. Measured with
-  // the filter (d378116ce + these edits, node 26.12.1): `PASS slop 4/4 suites, 59/59
-  // tests` — passRows > 0 and both shape assertions execute against real runner output.
+  // next comment says is short.
+  //
+  // The filter is `ssh`: dependency-free, so it cannot be MISSING on a box that skipped
+  // an install, and — the case that actually broke CI — green on a SHALLOW clone.
+  // `slop` was the earlier filter and is NOT safe here: four of its frontmatter tests
+  // stage a "witness" from a COMMIT-PINNED blob (`git show 7d4da04b...:slop/index.js`),
+  // and actions/checkout@v5 fetches with `fetch-depth: 1` (verified in CI job log
+  // 51623679022: `fetch-depth: 1`, `git fetch --depth=1 origin ...`), so those blobs are
+  // unreachable on the runner. `git show` exits 128, the witness is null, the tests skip,
+  // the runner totals the uck as INCOMPLETE, and `PASS row` is absent — so the guard
+  // below failed on `assert.ok(passRows > 0)` with its message `expected at least one
+  // PASS row`, which the parent reported only as `SUITE FAILED ... (status 1, signal
+  // null)`. Reproduced on a `--depth=1` clone: `node test/run-all.mjs --quiet slop` ->
+  // `INCOMPLETE slop ... 52/59 tests passed`. `ssh` has no commit-pinned fixture, and
+  // `node test/run-all.mjs --quiet ssh` prints `PASS ssh 3/3 suites, 21/21 tests` on the
+  // same shallow clone.
+  //
   // The census half of the claim ("every discovered uck has a ROW") lives in the guard
   // above, which runs the whole tree once, unfiltered, where that cost is what the
   // assertion actually needs.
-  const r = runRoot(["--quiet", "slop"]);
+  const r = runRoot(["--quiet", "ssh"]);
   const out = r.stdout + r.stderr;
   let passRows = 0;
   // Match on the trimmed FIELDS, not on a leading-space count. The first version

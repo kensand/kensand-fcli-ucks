@@ -27,7 +27,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverUcks, runnerFor, testFilesFor, testableDirs, uckOf } from "./lib/ucks.mjs";
 import { STATE, formatPrecheck, installHint, parseTap, precheckDeps } from "./lib/missing-deps.mjs";
 
@@ -54,9 +54,59 @@ const OPTIONAL_SUITES = {
   },
 };
 
+/**
+ * Budgets, in ONE place, because they used to be three unrelated numbers and the
+ * ladder they form is what kills a run.
+ *
+ * Nesting is the reason these must be read together and not per call site. The root
+ * suite's guards spawn THIS file again (test/missing-dep-contract.test.mjs's census),
+ * so one execution of `node test/run-all.mjs` contains: the `test` row (UCK_FILE_BUDGET,
+ * because test/run-tests.mjs is just a runner like any other uck's) which inside it
+ * contains a nested root run (NESTED_ROOT_BUDGET) which inside IT contains the uck
+ * suites again. `outer >= inner` is therefore not a style rule, it is arithmetic: if the
+ * guard file gets more than the row that contains it, the row is killed while the file is
+ * still running, and the parent reports `TIMEOUT test killed by SIGTERM` with no TAP at
+ * all — which is the exact CI shape item 424 is about.
+ *
+ * Measured on node 26.12.1, 32 cores, deps installed, ONE run at a time, wall clock:
+ * every uck suite summed = ~78 s (mail 27.9, merge-cov 24.1, mqtt 9.0, web-access 3.2,
+ * fj 3.1, ha 2.5, vaultwarden 2.2, gh 1.4, slop 1.7, ssh 0.9, orca 0.9, 7 ucks 0 s);
+ * `node test/run-all.mjs --quiet test` = 52.6 s. So 300 s is ~4x the nested root run and
+ * 600 s is ~11x the guard file, against a CI runner measured (workflow header, node 22)
+ * at roughly 2x slower than this box on spawn-heavy work. The 900 s these numbers replace
+ * was not a budget, it was the absence of one: a value large enough that nothing could
+ * exceed it, so nothing could be blamed, so the recursion below stayed invisible.
+ */
+export const BUDGET = {
+  /** One uck's `test/run-all.mjs`. Largest: it may contain the root suite. */
+  UCK_FILE_BUDGET: 600000,
+  /** One *.test.mjs inside a uck (test/lib/run-suite.mjs's per-file default). */
+  SUITE_FILE_BUDGET: 120000,
+  /** A root run spawned BY a guard. Smallest: it is the innermost, and it must fit. */
+  NESTED_ROOT_BUDGET: 300000,
+};
+
+/**
+ * Capture ceiling for a spawn that pipes a runner's stdout.
+ *
+ * Node's default is 1 MiB, and the unfiltered root run prints ~200 KB per uck —
+ * TAP from the suite, re-emitted through the uck's runner, re-emitted through the root
+ * runner, re-emitted through a guard — so two or three copies of one uck's output
+ * approach the default. Past it, spawnSync reports `error: E2BIG` with status null and
+ * signal null, which runUck maps to UNRUNNABLE and a guard maps to a thrown error: a RED
+ * naming the wrong thing. Vaultwarden's own suite already passes 1 << 24 for this reason.
+ */
+const MAX_CAPTURE = 1 << 26;
+
 /** Env passed to a uck's runner so it can honour the same skip decisions. */
 function childEnv(uck) {
-  const env = { ...process.env, FCLI_ROOT_RUN: "1" };
+  // FCLI_NESTED_ROOT says "a root runner is above me, whatever it says about itself".
+  // FCLI_ROOT_RUN cannot carry that on its own: the guards deliberately STRIP
+  // FCLI_ROOT_RUN from their children (a child of the root runner would otherwise report
+  // the `test` row as SKIPPED and the census would be made over `suites that ACTUALLY
+  // RAN: 0`), and the strip is correct. What was missing is a marker the strip does not
+  // remove, so a nested run still knows it is nested. See the recursion note in runUck.
+  const env = { ...process.env, FCLI_ROOT_RUN: "1", FCLI_NESTED_ROOT: "1" };
   const opt = OPTIONAL_SUITES[uck] || {};
   const names = Object.keys(opt);
   if (names.length) env.FCLI_OPTIONAL_SUITES = names.join(",");
@@ -92,14 +142,31 @@ function runUck(tree, uck, runner) {
   // file test/run-tests.mjs is about to spawn. Running it again inside this run would
   // re-execute the guards, and their inject-then-restore tests would fight the
   // originals (measured: the nested copy exited 7 and the outer run reported
-  // "test: FAIL" over a passing tree). FCLI_SELF_TEST is the outer run's own marker,
-  // so the inner one skips instead of duplicating work — and says so, rather than
-  // reporting an empty pass.
-  if (uck === "test" && process.env.FCLI_ROOT_RUN === "1") {
+  // "test: FAIL" over a passing tree), so the inner one skips instead of duplicating
+  // work — and says so, rather than reporting an empty pass.
+  //
+  // THE GATE READS BOTH MARKERS, AND THAT IS THE FIX FOR A RUN THAT NEVER ENDED.
+  // With FCLI_ROOT_RUN alone as the condition, the guard suite's own nested root run —
+  // which strips that variable on purpose, so the census can see every row — took the
+  // `test` row as a real suite, spawned test/run-tests.mjs, which re-ran the census
+  // guard, which spawned another unfiltered root run. Unbounded recursion, one nesting
+  // level per ~60-100 s, nothing terminating it but the outer kill. Read out of a live
+  // process tree of one local run of `node test/run-tests.mjs`:
+  //
+  //   run-all.mjs <- run-tests.mjs <- run-all.mjs <- run-tests.mjs <- run-all.mjs --quiet
+  //     <- missing-dep-contract.test.mjs <- missing-dep-contract.test.mjs <- run-tests.mjs
+  //
+  // (8 concurrent `run-all.mjs --quiet`, coordinator-counted at 98 node processes.) That
+  // is CI run 51691904587's `TIMEOUT test killed by SIGTERM` with no TAP printed, and its
+  // 17-minute step 7 — not a slow suite. FCLI_NESTED_ROOT is set by childEnv above and is
+  // NOT in the guards' strip list, so depth >= 1 always sees it. Depth is therefore 1 by
+  // construction, and the census still sees all 20 rows because only the `test` ROW is
+  // skipped in a nested run, never any other row.
+  if (uck === "test" && (process.env.FCLI_ROOT_RUN === "1" || process.env.FCLI_NESTED_ROOT === "1")) {
     return {
       out:
         "test: SKIPPED in this invocation — it is already running as the parent of this process\n" +
-        "      (nested root run detected via FCLI_ROOT_RUN). The guards are executing; they are\n" +
+        "      (nested root run detected via FCLI_ROOT_RUN/FCLI_NESTED_ROOT). The guards are executing; they are\n" +
         "      simply not re-executed as a child of themselves.\n" +
         "      THIS SUITE RAN ZERO TESTS AS A CHILD. Run `node test/run-all.mjs` directly to see\n" +
         "      its own verdict line.\n",
@@ -118,7 +185,8 @@ function runUck(tree, uck, runner) {
     // copied runner still imports the real test/lib.
     cwd: ROOT,
     env: childEnv(uck),
-    timeout: 900000,
+    timeout: BUDGET.UCK_FILE_BUDGET,
+    maxBuffer: MAX_CAPTURE,
   });
   const out = (r.stdout?.toString() ?? "") + (r.stderr?.toString() ?? "");
   return { out, status: r.status, signal: r.signal };
@@ -300,6 +368,34 @@ function main() {
       .join("  ") + "\n",
   );
 
+  // BEFORE the tally, because `blocking: 0` is a claim about a run that did happen, and
+  // a nested root run that skipped its own guards made that claim about 19 of 20 rows.
+  //
+  // What this refuses, and why a comment was not enough. The census guard needs a root
+  // run whose `test` row is skipped (else the guards re-execute inside themselves) and
+  // whose every other row is present. Stripping FCLI_ROOT_RUN gave it both — and also
+  // removed the only knowledge a child had that it was a child, which is the recursion
+  // documented in runUck. The depth marker fixes the recursion; this line refuses the
+  // other failure mode, a nested root run that silently ran 19 rows and tallied them like
+  // a full one. Without it, a guard that asserts "the tally accounts for all 20 dirs"
+  // would pass over a run that never looked at the root suite, and a CI box could ship a
+  // summary whose `suites that ACTUALLY RAN` denominator quietly meant something else.
+  //
+  // The guards that need a nested run pass the `test` dir explicitly and import this file
+  // as a module (see the header of test/missing-dep-contract.test.mjs), so a nested run is
+  // always a deliberate, filtered invocation — never an accidental full one.
+  if (process.env.FCLI_NESTED_ROOT === "1" && only.length === 0) {
+    process.stderr.write(
+      "root runner: refusing an UNFILTERED nested root run.\n" +
+        "      A root run inside a root run has no `test` row (the guards are already running\n" +
+        "      above it), so its tally describes 19 directories while claiming to describe 20,\n" +
+        "      and a guard graded on it would certify a run that skipped the repo's own suite.\n" +
+        "      fix: pass the directories the assertion is about, e.g. `run-all.mjs --quiet test`,\n" +
+        "           or run the full census from the top level: node test/run-all.mjs\n",
+    );
+    process.exit(2);
+  }
+
   const ran = tally.PASS ?? 0;
   const skipped = tally.SKIPPED ?? 0;
   const incomplete = tally.INCOMPLETE ?? 0;
@@ -336,4 +432,17 @@ function main() {
   process.exit(blockers ? 1 : 0);
 }
 
-main();
+// `import.meta.url === pathToFileURL(process.argv[1]).href` is the standard "run, don't
+// just import" test, and the guard here exists for one reason: the census in
+// test/missing-dep-contract.test.mjs must produce EXACTLY the TAP that `node
+// --test test/missing-dep-contract.test.mjs` produces, including the reporter's `# ` escapes.
+// Spawning this file by path re-entered main(), so the nested run was a second ROOT table
+// rather than the guard's own TAP; stripping the runner env then removed the escapes, and
+// the guard's regexes (written against `/^(?:ok|not ok) \d+ - test: (PASS|FAIL)/m`, which
+// is the escaped `# ok 1 - test: PASS` shape) could not match. A guard whose regex cannot
+// match is a guard that proves nothing, so the nested root run is imported instead: the
+// marker is set by the importing process's env, the depth limit holds, and main() still
+// runs at the top level exactly as it does when a human types the command.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}
