@@ -13,8 +13,10 @@ import os from "node:os";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SERVER = path.join(here, "blender_server.py");
-const HOST = "127.0.0.1";
-const PORT = 9876;
+// Overridable so a test can point the client at an ephemeral fixture; the default is the
+// port blender_server.py binds, and a normal run (no env set) is unchanged.
+const HOST = process.env.BLENDER_HOST || "127.0.0.1";
+const PORT = Number(process.env.BLENDER_PORT) || 9876;
 const PID_FILE = path.join(os.tmpdir(), "f_blender_server.pid");
 const LOG_FILE = path.join(os.tmpdir(), "f_blender_server.log");
 
