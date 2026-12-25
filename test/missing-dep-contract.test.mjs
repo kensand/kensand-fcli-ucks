@@ -32,12 +32,36 @@ const UCKS = discoverUcks(ROOT);
  * "no PASS row" — a RED that blames the summary for the harness's own truncation.
  * Several guards in this file got exactly that misleading failure while they raced
  * each other over ssh/test/, which is what the serial `describe` below is for.
+ *
+ * The env is stripped (and `env` takes no arguments for this guard's own children) for
+ * the reason test/incomplete-suite.test.mjs's runRoot records: `run-all.mjs` reads
+ * `FCLI_ROOT_RUN` to decide whether the `test` row is a re-execution of itself. This
+ * guard is a CHILD of the root runner that set `FCLI_ROOT_RUN=1` and it spawns the root
+ * runner again, so without the strip every nested run took the duplicate-detector path:
+ * the `test` row was skipped and `slop`'s row came back INCOMPLETE.
+ *
+ * Measured with node 22.24.0, HOME pinned, deps installed, in a CI-shaped container (see
+ * the commit this edit is in): a child `run-all.mjs --quiet slop` with the inherited
+ * marker printed
+ *
+ *   INCOMPLETE  slop         1 suite(s) ran but skipped rungs...
+ *   suites that ACTUALLY RAN: 0 of 1 considered
+ *
+ * while every suite file itself was green, and the `a green root run reports TEST
+ * COUNTS` guard (which requires at least one PASS row) then failed with "expected at
+ * least one PASS row". That is the CI-red the parent SUITE row printed as only
+ * `status 1, signal null`.
  */
 const runRoot = (args = []) => {
   const r = spawnSync(process.execPath, [path.join(ROOT, "test", "run-all.mjs"), ...args], {
     cwd: ROOT,
     encoding: "utf8",
     timeout: 900000,
+    env: (() => {
+      const e = { ...process.env };
+      for (const k of ["NODE_TEST_CONTEXT", "NODE_TEST_WORKER_ID", "NODE_TEST_REPORTER", "FCLI_ROOT_RUN", "FCLI_SELF_TEST"]) delete e[k];
+      return e;
+    })(),
   });
   if (r.error) throw r.error;
   if (r.signal) throw new Error(`the root runner was killed by ${r.signal}; output:\n${(r.stdout + r.stderr).slice(-2000)}`);
