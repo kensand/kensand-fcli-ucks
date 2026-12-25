@@ -113,22 +113,22 @@ function configCred() {
 // -------------------------------------------------------------------- creds
 
 /**
- * Is the creds store open? ASK creds first; the lockfile is only a fallback.
+ * Is the creds store open? ASK creds. Never read the lockfile.
  *
- * This exists because the lockfile cannot answer the question. `f creds unlock
- * --permanent` (the key-file path, and the only path a headless guest has —
- * there is no TTY for an interactive unlock) leaves `.creds-daemon` without a
- * usable `ttl`, so the old `start + ttl*1000 > now` arithmetic evaluates to
- * NaN, the comparison is false, and `f ssh status` printed "creds locked"
- * while every other `f` command worked and `f creds status` said "unlocked
- * (permanent, key file)". Host access failed with creds perfectly healthy, and
- * the remedy it prescribed was already done. CONTRACT C0: ask, don't peek.
+ * CONTRACT C0: "unlocked" is not a fact a consumer can compute, it is a decision
+ * creds makes and acts on. `f creds unlock --permanent` writes `.creds-daemon`
+ * with `{"ttl":null,"permanent":true}`, so any `start + ttl*1000 > now` check
+ * (or an `!lf.ttl` guard) calls a live, permanently-open store "expired at t=0" —
+ * `f ssh status` said "creds locked" right beside `f creds status` saying
+ * "unlocked (permanent)". That split-brain is the bug this function exists to
+ * stop, and the fix is to have no second reader: grep for `.creds-daemon` here
+ * and you will not find one.
  *
- * Order matters as much as the answer: probing the socket before asking creds
- * answers from our own guess and never triggers creds' key-file revival, which
- * re-creates the same ticket. creds gets the first chance; the lockfile is
- * consulted only when no credsApi is available (a published `f` hands
- * ctx = {fVersion, ucks, self} and no credsApi).
+ * With a credsApi (the harness hands ctx.registry.creds.credsApi to run()) creds
+ * answers directly: `status()` for the verdict and `list()` as a read probe.
+ * With no credsApi there is still a creds uck; ask it the way the CLI does,
+ * `f creds status`, so the answer is creds' own with zero lockfile peeking.
+ * Only when neither can answer at all do we say "not open" — never guess.
  */
 async function storeOpen(credsApi) {
   if (credsApi && typeof credsApi.status === "function") {
@@ -141,11 +141,11 @@ async function storeOpen(credsApi) {
         return st;
       }
     } catch {
-      /* creds gave no usable answer — fall through to the lockfile */
+      /* creds gave no usable answer — try the next creds interface */
     }
   }
   if (credsApi && typeof credsApi.list === "function") {
-    // A store that answers a read at all is open, whatever the lockfile claims.
+    // A store that answers a read at all is open, whatever else is true.
     try {
       await credsApi.list();
       return true;
@@ -154,46 +154,42 @@ async function storeOpen(credsApi) {
       return true; // reachable but errored: open; the read path will explain
     }
   }
-  if (credsUnlocked()) return true;
-  // A permanent unlock is recorded without a ttl: tell "no ttl because it is
-  // permanent" apart from "expired", which the raw arithmetic could not.
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(F, ".creds-daemon"), "utf8"));
-    if (raw?.pid) {
-      try {
-        process.kill(raw.pid, 0);
-        if (raw.permanent === true || raw.ttl == null || !Number.isFinite(raw.ttl)) {
-          return true;
-        }
-      } catch {
-        return false; // daemon gone
-      }
-    }
-  } catch {
-    /* no lockfile at all */
-  }
+  // No credsApi in this process. There is still a creds uck: ask it the way the
+  // CLI does, and let creds own the verdict. No lockfile fallback exists.
+  const viaCli = credsStatusCliOpen();
+  if (viaCli !== null) return viaCli;
   return false;
 }
 
-/** Live unlocked daemon state, from the lockfile (fallback path only). */
-function credsUnlocked() {
-  let lf;
+/**
+ * `f creds status` — creds' own answer for a process that was handed no
+ * credsApi. Parsed rather than mirrored: the literal word `unlocked` at the
+ * start of a line is creds' `status` output contract (see creds/index.js), and
+ * anything unparseable/wrong is "not open". Returns true/false, or null when
+ * no creds binary could be asked at all.
+ */
+function credsStatusCliOpen() {
+  const bin = process.env.FCLI_BIN || process.env.F_BIN || "f";
+  let out;
   try {
-    lf = JSON.parse(fs.readFileSync(path.join(F, ".creds-daemon"), "utf8"));
+    out = execFileSync(bin, ["creds", "status"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 8_000,
+    });
   } catch {
     return null;
   }
-  if (!lf?.pid || !lf?.start || !lf?.ttl) return null;
-  try {
-    process.kill(lf.pid, 0);
-  } catch {
-    return null;
-  }
-  return lf.start + lf.ttl * 1000 > Date.now() ? { socket: lf.socket || CRED_SOCKET } : null;
+  const first = (out ?? "").trim().split("\n")[0]?.trim() ?? "";
+  if (/^unlocked\b/i.test(first)) return true;
+  if (/^locked\b/i.test(first)) return false;
+  return null;
 }
 
 /**
- * One request to the creds daemon over its unix socket.
+ * One request to the creds daemon over its unix socket (raw fallback only — a
+ * credsApi, when present, answers first; this is the C3 path for a published
+ * `f` that hands ctx with no credsApi, and it is a read, never a lock verdict).
  *
  * The daemon answers with a single JSON object and NO trailing newline
  * (`socket.end(JSON.stringify(resp))` in creds/daemon.js), then closes. Reading
@@ -270,6 +266,31 @@ async function readCred(name, credsApi, socket = CRED_SOCKET) {
     const p = providerGet(name);
     if (p.value) return { value: p.value, src: `vault:${name}` };
     return p.error ? { error: p.error } : { missing: true };
+  }
+
+  // CONTRACT C0 / §6.1: `resolveCred` is the ONE sanctioned way for an uck to
+  // obtain a credential — it answers found / locked / missing / provider /
+  // no-store / timeout from creds itself, so ssh cannot disagree with `f creds
+  // status`. It also runs the provider ladder, so a vault-backed (mirror-only)
+  // key resolves the same as a box-local one. `credsApi.get` is the older same
+  // surface (credential + CredsError.kind); tried only when resolveCred is gone.
+  if (credsApi && typeof credsApi.resolveCred === "function") {
+    try {
+      const r = await credsApi.resolveCred({ names: [name] });
+      if (r && r.token != null && r.token !== "") {
+        return { value: r.token, src: `creds:${name}` };
+      }
+      // creds answered and had no such name / the store refused.
+      if (r && r.reason === "locked") return { locked: true };
+      if (r && r.reason === "provider") return { error: r.detail ?? `provider failed for '${name}'` };
+      // missing / no-store: fall through to the raw read below (a bare socket
+      // read still serves the local box, and no verdict is invented here).
+    } catch (e) {
+      const k = e && e.kind;
+      if (k === "locked") return { locked: true };
+      if (k === "provider" || k === "other") return { error: e?.message ?? String(e) };
+      /* missing: try the next reader */
+    }
   }
 
   if (credsApi && typeof credsApi.get === "function") {
@@ -455,7 +476,10 @@ async function probeBox(credsApi, names) {
   // "creds are locked / fix: f creds unlock". A store with no readable lockfile has
   // the conventional socket, and an unreachable daemon answers as a miss, not a lock.
   if (!(await storeOpen(credsApi))) return { locked: true, tried };
-  const socket = credsUnlocked()?.socket || CRED_SOCKET;
+  // The socket is a LOCATION, not an opinion about openness (C0). With a credsApi
+  // the reads below go through creds; the conventional socket is the only one
+  // an uck may assume, and a credsApi that answered the read never needs it.
+  const socket = CRED_SOCKET;
   for (const name of names) {
     if (tried.includes(name)) continue;
     if (name.startsWith("file:") || name.includes("::")) {
