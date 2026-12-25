@@ -30,11 +30,36 @@ jobs:
       # list would make a green run mean nothing.
       - name: enumerate ucks
         run: |
-          for d in */; do
-            [ -f "$d/index.js" ] && echo "${d%/}"
-          done | tee /tmp/ucks.txt
+          # The predicate MUST be the one the root runner discovers with: a direct child
+          # holding BOTH package.json and index.js (test/lib/ucks.mjs, discoverUcks). This
+          # step used to match `index.js` alone, which made it disagree with the runner that
+          # steps 7 and 8 grade. Measured on current main at d378116ce: the old line printed
+          # `found 19 uck(s)`, while the root runner's summary considered 20 dirs -- the same
+          # 19 ucks (discoverUcks(process.cwd()) returns 19) plus test/, which is a row of
+          # its own. The earlier 19-vs-18 gap at e4311bbb3 was mail/ carrying index.js with no
+          # package.json (the probe commit "a no-test uck in the tree"); mail/ now has
+          # package.json, so that gap is closed and step 4 and discoverUcks both see all 19
+          # ucks. The fix is still the shared predicate: a dir announced here but
+          # invisible to the runner gives one job two denominators, which is the failure the
+          # comment above this step exists to prevent, and the NOTE guard below still names
+          # any index.js-only dir loudly instead of dropping it.
+          #
+          # Printed from node against the shipped library rather than retyped in shell: a
+          # second copy of the rule is a second thing that can drift, and drift is the bug.
+          node --input-type=module -e '
+            import { discoverUcks } from "./test/lib/ucks.mjs";
+            process.stdout.write(discoverUcks(process.cwd()).join("\n") + "\n");
+          ' | tee /tmp/ucks.txt
           n=$(wc -l < /tmp/ucks.txt)
           echo "found $n uck(s)"
+          # Guard the guard. A green run over a silently shrunken roster proves nothing, so a
+          # dir that looks like an uck but cannot be discovered is named here instead of being
+          # dropped quietly.
+          for d in */; do
+            d="${d%/}"
+            [ -f "$d/index.js" ] || continue
+            grep -qx "$d" /tmp/ucks.txt || echo "NOTE $d: has index.js but is not a uck (no package.json) -- the dep, register and test steps will not see it"
+          done
           test "$n" -ge 1
 
       - name: dependency install from a clean checkout
