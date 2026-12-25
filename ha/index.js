@@ -1166,7 +1166,7 @@ export function register(_ctx) {
   return {
     name: "ha",
     skills: [{ name: "f-ha", path: path.join(_here, "SKILL.md") }],
-    desc: "Home Assistant: states, service calls, scenes, automations, history, weather, calendars; creds: <host>-host + <host>-token (or combined <host> = url|token)",
+    desc: "Home Assistant: states, service calls, scenes, automations, history, weather, calendars; creds: host + token",
     run: async (_argv, args, ctx) => {
       const _ = args._ ?? [];
       let flagUrl = null;
