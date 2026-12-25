@@ -43,10 +43,18 @@ const runRoot = (args) => spawnSync(process.execPath, [path.join(ROOT, "test", "
   encoding: "utf8",
   timeout: 900000,
   // Strip the parent's runner identity, or the child refuses to run files and this
-  // guard would assert over an empty run.
+  // guard would assert over an empty run. FCLI_SELF_TEST goes with FCLI_ROOT_RUN: the
+  // pair describes one runner's relationship to its parent, and a stale FCLI_SELF_TEST
+  // would make a nested harness believe a guard suite is already running above it.
   env: (() => {
     const e = { ...process.env };
-    for (const k of ["NODE_TEST_CONTEXT", "NODE_TEST_WORKER_ID", "NODE_TEST_REPORTER", "FCLI_ROOT_RUN"]) delete e[k];
+    // FCLI_SELF_TEST goes with FCLI_ROOT_RUN: the pair describes ONE runner's relation
+    // to ITS parent, and run-all.mjs reads it to decide whether the `test` row is a
+    // duplicate of the process above it. A stale FCLI_SELF_TEST inherited across a
+    // grandchild would make a nested root run skip its own guards and report
+    // `suites that ACTUALLY RAN: 0`, which is the failure these guards then blame on
+    // the runner. Same reason NODE_TEST_CONTEXT is stripped two lines above.
+    for (const k of ["NODE_TEST_CONTEXT", "NODE_TEST_WORKER_ID", "NODE_TEST_REPORTER", "FCLI_ROOT_RUN", "FCLI_SELF_TEST"]) delete e[k];
     return e;
   })(),
 });
@@ -80,6 +88,11 @@ test("a loudly-incomplete suite does not block, is not called PASS, and cannot d
   const uck = "ssh";
   const runner = path.join(ROOT, uck, "test", "run-all.mjs");
   const injected = path.join(ROOT, uck, "test", "zz-injected-incomplete.test.mjs");
+  // existsSync BEFORE readFileSync. As written, a missing runner threw ENOENT out of the
+  // read, so the next line — the precondition that would name the real problem — could
+  // never run, and the RED named a file path instead of the missing entry point. Same
+  // ordering the sibling guard in missing-dep-contract.test.mjs now uses.
+  assert.ok(existsSync(runner), `${runner} must exist: this guard mutates it to prove the runner distinguishes INCOMPLETE from FAIL`);
   const original = readFileSync(runner, "utf8");
   assert.ok(!existsSync(injected), "the injected filename must not already exist");
   assert.ok(!existsSync(path.join(ROOT, uck, "test", "zz-injected-must-fail.test.mjs")), "a sibling guard left debris behind");
