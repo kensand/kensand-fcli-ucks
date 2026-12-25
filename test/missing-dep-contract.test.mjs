@@ -13,11 +13,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { formatPrecheck, importCatchBoundaries, installHint, isResolved, parseTap, precheckDeps } from "./lib/missing-deps.mjs";
 import { discoverUcks, runnerFor, testFilesFor, testableDirs, ucksWithLooseTests } from "./lib/ucks.mjs";
+import { BUDGET } from "./run-all.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(here, "..");
@@ -31,12 +33,42 @@ const UCKS = discoverUcks(ROOT);
  * "no PASS row" — a RED that blames the summary for the harness's own truncation.
  * Several guards in this file got exactly that misleading failure while they raced
  * each other over ssh/test/, which is what the serial `describe` below is for.
+ *
+ * The env is stripped (and `env` takes no arguments for this guard's own children) for
+ * the reason test/incomplete-suite.test.mjs's runRoot records: `run-all.mjs` reads
+ * `FCLI_ROOT_RUN` to decide whether the `test` row is a re-execution of itself. This
+ * guard is a CHILD of the root runner that set `FCLI_ROOT_RUN=1` and it spawns the root
+ * runner again, so without the strip every nested run took the duplicate-detector path:
+ * the `test` row was skipped and `slop`'s row came back INCOMPLETE.
+ *
+ * Measured with node 22.24.0, HOME pinned, deps installed, in a CI-shaped container (see
+ * the commit this edit is in): a child `run-all.mjs --quiet slop` with the inherited
+ * marker printed
+ *
+ *   INCOMPLETE  slop         1 suite(s) ran but skipped rungs...
+ *   suites that ACTUALLY RAN: 0 of 1 considered
+ *
+ * while every suite file itself was green, and the `a green root run reports TEST
+ * COUNTS` guard (which requires at least one PASS row) then failed with "expected at
+ * least one PASS row". That is the CI-red the parent SUITE row printed as only
+ * `status 1, signal null`.
  */
 const runRoot = (args = []) => {
   const r = spawnSync(process.execPath, [path.join(ROOT, "test", "run-all.mjs"), ...args], {
     cwd: ROOT,
     encoding: "utf8",
-    timeout: 900000,
+    // From the ladder in run-all.mjs, NOT a number local to this file: this spawn is the
+    // nested root run, and it has to finish INSIDE the row that contains it. A 900000
+    // here was 1.5x the 600 s `test` row, so the parent killed the guard file first and
+    // reported `TIMEOUT test killed by SIGTERM` with no TAP — the exact CI shape item 424
+    // is about. NESTED_ROOT_BUDGET (300 s) is the innermost rung and fits.
+    timeout: BUDGET.NESTED_ROOT_BUDGET,
+    maxBuffer: 1 << 26,
+    env: (() => {
+      const e = { ...process.env };
+      for (const k of ["NODE_TEST_CONTEXT", "NODE_TEST_WORKER_ID", "NODE_TEST_REPORTER", "FCLI_ROOT_RUN", "FCLI_SELF_TEST"]) delete e[k];
+      return e;
+    })(),
   });
   if (r.error) throw r.error;
   if (r.signal) throw new Error(`the root runner was killed by ${r.signal}; output:\n${(r.stdout + r.stderr).slice(-2000)}`);
@@ -45,13 +77,84 @@ const runRoot = (args = []) => {
 
 /* ---------------------------- the summary exists ---------------------------- */
 
+/**
+ * The one directory these guards are allowed to mutate: a copy, never the working tree.
+ *
+ * The guard below has to make a real uck go RED, which means replacing and deleting
+ * ssh/test/run-all.mjs. Doing that IN THE WORKING TREE is unsafe for a reason the file
+ * records and did not resolve: Node runs top-level tests CONCURRENTLY, `describe
+ * ({concurrency:false})` only serialises a suite's subtests, and Node 26 rejects
+ * `--no-file-parallelism`, so the file itself says the mutation window cannot be closed
+ * by ordering. Measured on d378116ce (node 26.12.1, deps installed,
+ * HOME=/tmp/f-ci-home422, this mutation running while its siblings ran): the sibling
+ * "every uck runner sets an exit status" read
+ *
+ *   AssertionError: ssh/test/run-all.mjs must go through test/lib/run-suite.mjs
+ *   actual: process.stdout.write("all suites passed\n"); process.exitCode = 0;
+ *
+ * which is this file's own stub, not repo content — so a RED was blaming the code for a
+ * race inside the harness, precisely what the header says it wanted to avoid. Worse, the
+ * window is destructive: `git checkout -- <path>` (mine, or a parallel worker's in a
+ * shared workspace) restores the file inside the mutation window, and the guard's
+ * `finally` then writes its now-STALE `original` back over the tree. Copying the uck
+ * costs ~2 MB, makes the mutation invisible to every sibling, and removes the stale
+ * restore from the tree entirely.
+ */
+function scratchCopyOf(uck) {
+  const root = mkdtempSync(path.join(os.tmpdir(), `fcli-mut-${uck}-`));
+  const dst = path.join(root, uck);
+  mkdirSync(dst, { recursive: true });
+  // package.json + index.js are what discoverUcks() requires; test/ is what it runs.
+  // node_modules is deliberately NOT copied: it is gitignored, and a copy of fj's would
+  // put a multi-hundred-MB tree in /tmp for every run of this file.
+  for (const f of ["package.json", "index.js"]) {
+    const src = path.join(ROOT, uck, f);
+    if (fsSync.existsSync(src)) copyFileSync(src, path.join(dst, f));
+  }
+  cpSync(path.join(ROOT, uck, "test"), path.join(dst, "test"), {
+    recursive: true,
+    filter: (s) => !s.split(path.sep).includes("node_modules"),
+  });
+  // The copied runner loads its harness by RELATIVE path — `import … from
+  // "../../test/lib/run-suite.mjs"` — and the root runner spawns it with the real repo as
+  // cwd (see runUck), so the copy is only runnable if that relative path exists inside
+  // it too. Measured without this: ERR_MODULE_NOT_FOUND for
+  // /tmp/fcli-mut-ssh-*/test/lib/run-suite.mjs, reported as `FAIL ssh exit 1: (no failure
+  // line in output)`. The copy is a link, not a second copy of the harness: one lib, and
+  // the guard mutates a runner, never the lib beside it.
+  mkdirSync(path.join(root, "test"), { recursive: true });
+  fsSync.symlinkSync(path.join(ROOT, "test", "lib"), path.join(root, "test", "lib"), "dir");
+  return root;
+}
+
 test("the root command is satisfiable and prints a verdict for every uck", () => {
   // Issue #17 was: `node --test test/` at the root died with "Could not find
   // 'test/'". The minimum bar is that the command runs — but what kenny asked for is
   // "I can always tell which suites actually ran", so the assertion is about
   // COVERAGE of the summary, not about its exit code: every discovered uck must be a
   // row, because an absent row is indistinguishable from a suite silently skipped.
-  const r = runRoot(["--quiet"]);
+  //
+  // The dirs are named EXPLICITLY, and that is what makes this a legal nested run.
+  // run-all.mjs refuses an UNFILTERED nested root run (exit 2, before the
+  // `suites that ACTUALLY RAN` line this guard asserts on): a nested root run has no
+  // `test` row — the guards are already running above it — and an unfiltered tally
+  // that swept 19 of 20 dirs while calling itself a census is what it forbids. CI
+  // run 51700521380 proved the refusal is a real exit-2: this guard's `--quiet` came
+  // back with the whole 20-row summary, then the refusal, and the `must state how
+  // many suites really ran` assertion failed on the missing line.
+  //
+  // Naming the dirs is not a bypass. `only` is the argv's non-dash tokens, and the
+  // loop over `testableDirs(tree)` keeps a row only when `only.includes(uck)`, so
+  // passing exactly `expectedDirs` (computed below, and read from the same
+  // testableDirs) yields the SAME 20 rows in the SAME order — the census is no less
+  // complete than the unfiltered run it replaces. `test` is one of them, and it is
+  // still emitted as a row: runUck() takes the self-skip branch (FCLI_NESTED_ROOT is
+  // inherited; the strip list drops runner identity, not nesting), returns
+  // selfSkipped, and run-all.mjs tallies that SKIPPED rather than PASS. Note the
+  // refusal counts only non-dash tokens, so even `--quiet test` would satisfy it; the
+  // full list is passed instead because the assertion below is about ALL twenty.
+  const expectedDirs = testableDirs(ROOT);
+  const r = runRoot(["--quiet", ...expectedDirs]);
   const out = r.stdout + r.stderr;
   assert.match(out, /PER-UCK SUMMARY/, "must print a per-uck summary");
   assert.match(out, /suites that ACTUALLY RAN: \d+/, "must state how many suites really ran");
@@ -72,7 +175,8 @@ test("the root command is satisfiable and prints a verdict for every uck", () =>
   // discoverUcks() here demanded 16 and got 17, because test/ holds tests and is
   // legitimately not a uck — the same uck-vs-directory confusion that made the first
   // draft assert a NO-TESTS row for test/ and hunt its guards in test/test/.
-  const expectedDirs = testableDirs(ROOT);
+  // `expectedDirs` is the same list handed to the runner above, so the census
+  // denominator and the args the runner was given can never drift apart.
   const total = [...tally[0].matchAll(/=(\d+)/g)].reduce((n, m) => n + Number(m[1]), 0);
   assert.equal(total, expectedDirs.length, `tally must account for all ${expectedDirs.length} testable dirs, counted ${total}`);
 });
@@ -82,7 +186,34 @@ test("a green root run reports TEST COUNTS, not just the word 'PASS'", () => {
   // verify. Measured before this change: fj printed "all 4 suites passed" while its
   // own guard had been satisfied by a `# tests 3` line it never actually parsed, so
   // nothing anywhere reported what had run. Every PASS row must carry numbers.
-  const r = runRoot(["--quiet"]);
+  //
+  // Filtered to one uck, and filtered for a reason. What this loop asserts is a
+  // PROPERTY OF EVERY PASS ROW (it carries suite and test counts), and a property of
+  // every row is established by any row — it is not bought by running all twenty.
+  // Unfiltered, this one guard spawns a complete root run (~10 uck suites + the root
+  // guards) and contributes ~200 s to the file's wall time, which is the resource the
+  // next comment says is short.
+  //
+  // The filter is `ssh`: dependency-free, so it cannot be MISSING on a box that skipped
+  // an install, and — the case that actually broke CI — green on a SHALLOW clone.
+  // `slop` was the earlier filter and is NOT safe here: four of its frontmatter tests
+  // stage a "witness" from a COMMIT-PINNED blob (`git show 7d4da04b...:slop/index.js`),
+  // and actions/checkout@v5 fetches with `fetch-depth: 1` (verified in CI job log
+  // 51623679022: `fetch-depth: 1`, `git fetch --depth=1 origin ...`), so those blobs are
+  // unreachable on the runner. `git show` exits 128, the witness is null, the tests skip,
+  // the runner totals the uck as INCOMPLETE, and `PASS row` is absent — so the guard
+  // below failed on `assert.ok(passRows > 0)` with its message `expected at least one
+  // PASS row`, which the parent reported only as `SUITE FAILED ... (status 1, signal
+  // null)`. Reproduced on a `--depth=1` clone: `node test/run-all.mjs --quiet slop` ->
+  // `INCOMPLETE slop ... 52/59 tests passed`. `ssh` has no commit-pinned fixture, and
+  // `node test/run-all.mjs --quiet ssh` prints `PASS ssh 3/3 suites, 21/21 tests` on the
+  // same shallow clone.
+  //
+  // The census half of the claim ("every discovered uck has a ROW") lives in the guard
+  // above, which runs every testable dir once — named explicitly, because an
+  // unfiltered nested root run is refused — where that cost is what the assertion
+  // actually needs.
+  const r = runRoot(["--quiet", "ssh"]);
   const out = r.stdout + r.stderr;
   let passRows = 0;
   // Match on the trimmed FIELDS, not on a leading-space count. The first version
@@ -305,36 +436,60 @@ try {
 
 
 /* ---------------------------------------------------------------------------
- * THE MUTATING GUARD — ONE TEST, ON PURPOSE.
+ * THE MUTATING GUARD — ONE TEST, ON A COPY, ON PURPOSE.
  *
- * These three checks temporarily replace or delete ssh's runner to prove the root
- * runner can go RED. Node runs TOP-LEVEL tests concurrently by default, so while
- * one of them held ssh's runner replaced by a stub, two other guards (this file's
- * "every uck runner sets an exit status", and the summary guards that spawn the root
- * runner over all ucks) read the stub and failed — a RED blaming the code for a race
- * inside the test file. Wrapping them in `describe(..., { concurrency: false })` did
- * NOT fix it: that option serialises a suite's SUBTESTS, not sibling top-level tests,
- * and the guard still read the stub mid-mutation. Node 26 also rejects
- * `--no-file-parallelism`, so it cannot be fixed by a flag either.
+ * These three checks temporarily replace or delete a runner to prove the root runner
+ * can go RED. Node runs TOP-LEVEL tests concurrently by default, so while one of them
+ * held ssh's runner replaced by a stub, two other guards (this file's "every uck runner
+ * sets an exit status", and the summary guards that spawn the root runner over all
+ * ucks) read the stub and failed — a RED blaming the code for a race inside the test
+ * file. Wrapping them in `describe(..., { concurrency: false })` did NOT fix it: that
+ * option serialises a suite's SUBTESTS, not sibling top-level tests, and the guard still
+ * read the stub mid-mutation. Node 26 also rejects `--no-file-parallelism`, so it cannot
+ * be fixed by a flag either.
  *
- * So all three mutations happen inside a single test, where they are sequential by
- * construction and each restores ssh before the next begins.
+ * Two things were therefore needed, and both are here now. All three mutations stay in a
+ * single test (sequential by construction, each restoring before the next begins), AND
+ * they happen in a scratch copy of the uck (scratchCopyOf) rather than in the working
+ * tree — because ordering could not close the window, and a window that cannot be closed
+ * must not contain anyone else's files. See scratchCopyOf for the stale-`original`
+ * overwrite this also removes.
  * ------------------------------------------------------------------------- */
 test("the root runner goes RED for each way a suite can hide: failing, unrunnable, uncounted", () => {
   const uck = "ssh";
-  const runner = path.join(ROOT, uck, "test", "run-all.mjs");
-  const injected = path.join(ROOT, uck, "test", "zz-injected-must-fail.test.mjs");
+  const tree = scratchCopyOf(uck);
+  const runner = path.join(tree, uck, "test", "run-all.mjs");
+  const injected = path.join(tree, uck, "test", "zz-injected-must-fail.test.mjs");
+  // Preconditions BEFORE the try, and they clean up on failure: an assert inside the try
+  // would leave scratchCopyOf's directory in /tmp forever. Measured: this box's /tmp
+  // filled its inode table today, so leaked fixture directories are not free.
+  let preok = false;
+  try {
+    assert.ok(existsSync(runner), `the copy must contain ${uck}/test/run-all.mjs, or this guard would prove nothing`);
+    assert.ok(!existsSync(injected), "the injected filename must not already exist");
+    preok = true;
+  } finally {
+    if (!preok) rmSync(tree, { recursive: true, force: true });
+  }
   const original = readFileSync(runner, "utf8");
-  assert.ok(!existsSync(injected), "the injected filename must not already exist");
 
   const summaryOf = (label) => {
-    const r = runRoot(["--quiet", uck]);
+    // --root points the nested runner at the scratch tree; see the --root note in
+    // test/run-all.mjs. Without it the copy would be undiscovered and every assertion
+    // below would be made over a run that never saw the mutation.
+    const r = runRoot(["--quiet", "--root", tree, uck]);
     const out = r.stdout + r.stderr;
-    assert.ok(!/PASS +ssh/.test(out), `${label}: ssh must not be reported PASS\n${out.slice(-1500)}`);
+    assert.ok(new RegExp(`PASS +${uck}`).test(out) === false, `${label}: ${uck} must not be reported PASS\n${out.slice(-1500)}`);
     return { status: r.status, out };
   };
 
   try {
+    // Preconditions: the copy must be a real uck with a real runner, or "it went RED"
+    // would be reachable from an empty fixture — the vacuity this repo keeps hitting.
+    assert.deepEqual(discoverUcks(tree), [uck], `the scratch tree must discover exactly ${uck}`);
+    assert.ok(runnerFor(tree, uck), "the copy must start with a runner, so its removal is the thing being tested");
+    assert.equal(runRoot(["--quiet", "--root", tree, uck]).status, 0, "the pristine copy must be green before any mutation");
+
     // (1) A real failing test must reach the summary as FAIL, with a non-zero exit.
     //     This is the case every CI has and every green-run claim depends on.
     writeFileSync(
@@ -343,18 +498,18 @@ test("the root runner goes RED for each way a suite can hide: failing, unrunnabl
     );
     let { status, out } = summaryOf("failing suite");
     assert.equal(status, 1, `a failing suite must make the root runner exit 1, got ${status}\n${out.slice(-1500)}`);
-    assert.match(out, /FAIL +ssh/, "the summary must name the failing uck");
+    assert.match(out, new RegExp(`FAIL +${uck}`), "the summary must name the failing uck");
     assert.match(out, /injected failure/, "the summary must name the FAILING TEST, not just 'exit 1'");
     assert.match(out, /blocking: [1-9]/, "the blocking count must be non-zero");
     rmSync(injected, { force: true });
-    assert.equal(runRoot(["--quiet", uck]).status, 0, "removing the injected file must return ssh to green");
+    assert.equal(runRoot(["--quiet", "--root", tree, uck]).status, 0, "removing the injected file must return the uck to green");
 
     // (2) Tests that exist with no entry point — the orca/ssh situation before this
     //     change. Silent, because `node --test <uck>/test/` only works if guessed.
     rmSync(runner);
     ({ status, out } = summaryOf("missing runner"));
     assert.equal(status, 1, `unrunnable tests must fail the root runner, got ${status}\n${out.slice(-1500)}`);
-    assert.match(out, /UNRUNNABLE +ssh/, "must report UNRUNNABLE, not PASS and not an absent row");
+    assert.match(out, new RegExp(`UNRUNNABLE +${uck}`), "must report UNRUNNABLE, not PASS and not an absent row");
     assert.match(out, /-> add ssh\/test\/run-all\.mjs/, "must name the remedy for the missing runner");
     writeFileSync(runner, original);
 
@@ -364,13 +519,18 @@ test("the root runner goes RED for each way a suite can hide: failing, unrunnabl
     writeFileSync(runner, 'process.stdout.write("all suites passed\\n");\nprocess.exitCode = 0;\n');
     ({ status, out } = summaryOf("uncounted green"));
     assert.equal(status, 1, `an uncounted green must fail the root runner, got ${status}\n${out.slice(-1500)}`);
-    assert.match(out, /UNRUNNABLE +ssh/, "must refuse to label an uncounted run PASS");
+    assert.match(out, new RegExp(`UNRUNNABLE +${uck}`), "must refuse to label an uncounted run PASS");
     assert.match(out, /without reporting suite and test counts/, "must say WHAT was missing");
   } finally {
     writeFileSync(runner, original);
     rmSync(injected, { force: true });
+    rmSync(tree, { recursive: true, force: true });
   }
-  assert.equal(runRoot(["--quiet", uck]).status, 0, "ssh must be restored to green before the file ends");
+  // The tree it mutated is a copy, so the working tree was never at risk. Assert that
+  // rather than trust it: this is the assertion that would have caught the version of
+  // this guard that wrote a stub into ssh/test/run-all.mjs for a sibling to read.
+  assert.equal(readFileSync(path.join(ROOT, uck, "test", "run-all.mjs"), "utf8").includes("run-suite.mjs"), true, "the working tree's ssh runner must be untouched by this guard");
+  assert.ok(!existsSync(path.join(ROOT, uck, "test", "zz-injected-must-fail.test.mjs")), "no injected file may reach the working tree");
 });
 
 /* ---------------- a nested runner must not silently run nothing ------------- */
