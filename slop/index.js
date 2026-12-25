@@ -9,19 +9,40 @@
 // never auto-fixed, and that split is the whole design: --fix may only ever do
 // something a human would agree with without reading the sentence.
 //
+// SEVERITY. Every hit carries a measurement in [0, 1], not a boolean. A rule
+// either fixes a constant (every deterministic rewrite is 1.0 — "a hard one",
+// applied as it always was) or measures the hit: an essay bullet scales with
+// its word count past the limit, the antithesis tic with the count past its
+// file threshold, an emphasis pile with the number of bold spans, and the
+// lexicon rules with how strongly the word reads as slop (pomp 0.5, hype 0.35,
+// an adverb like "honestly" 0.25). Two thresholds classify a hit:
+//   severity >= failAt  -> error   (fails the run, exit 1 — as any hit did)
+//   severity >= warnAt  -> warning (printed, does not by itself fail the exit)
+//   below warnAt        -> info    (printed by default; hidden with --quiet-info)
+// Both thresholds are configurable: --warn-at / --fail-at, SLOP_WARN_AT /
+// SLOP_FAIL_AT, or `slop: { warnAt, failAt }` in f.config.json (project walk-up,
+// then ~/.f/f.config.json), flag > env > config > default (0.3 / 0.7).
+// --strict makes warnings fail too. --fix applies only a hit whose action is
+// fix AND whose severity is >= failAt: a deterministic rewrite is 1.0 and so
+// always applies, while a measured fix would wait for a lower failAt.
+//
 // Commands:
 //   f slop [paths...]     scan files/dirs; no paths = changed text files
 //                         in the current git repo (diff HEAD + untracked)
 //   f slop -              scan stdin
 //   f slop --fix ...      apply deterministic fixes in place
 // Options:
-//   --all       scan the whole repo (git ls-files), not just changed files
-//   --code      also scan source files (comments count as prose too)
-//   --json      machine-readable output
-//   --max n     cap printed hits per file (default 25)
-//   --rules     list rule names and exit
-//   -h, --help  usage
-// Exit: 0 clean · 1 slop found (or remaining after --fix) · 2 usage error
+//   --all             scan the whole repo (git ls-files), not just changed files
+//   --code            also scan source files (comments count as prose too)
+//   --json            machine-readable output (hits carry `severity`)
+//   --max n           cap printed hits per file (default 25)
+//   --warn-at t       warn threshold, 0..1 (default 0.3)
+//   --fail-at t       error threshold, 0..1 (default 0.7)
+//   --strict          warnings fail the run (exit 1)
+//   --quiet-info      hide hits below warnAt
+//   --rules           list rule names, action (fix|flag) and severity range
+//   -h, --help        usage
+// Exit: 0 clean / warnings only · 1 error found (or remaining after --fix) · 2 usage
 
 import { readFileSync, writeFileSync, statSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -200,6 +221,66 @@ const MAX_LEAD_WORDS = 8;
 const SLOP_EMOJI = ["✨", "🚀", "🔥", "💡", "🌟", "🎉", "🤖", "👋", "🎯", "⚡"];
 const EMOJI_RE = new RegExp("[" + SLOP_EMOJI.map((e) => e.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("") + "]+", "g");
 
+// ---- severity ------------------------------------------------------------
+// Every rule emits a measurement in [0, 1]. A fix is a hard one (1.0) and
+// behaves exactly as it always did; a flag is measured, so the gate the two
+// thresholds draw can tell a strong tell from a mild one.
+
+const DEFAULT_WARN_AT = 0.3;
+const DEFAULT_FAIL_AT = 0.7;
+
+// How strongly a flagged word reads as slop. The lexicon is what a human
+// worries about first (pomp, hype) and a discourse adverb ("honestly") is the
+// mildest thing in the list, so the bands sit below the 0.7 error default:
+// a single flagged word is a warning; a file that has stacked them tips over.
+const SEVERITY_BY_FAMILY = {
+  pomp: 0.5,
+  hype: 0.35,
+  leak: 0.5,
+  chat: 0.9,
+  narration: 0.5,
+  fmt: 0.5,
+  vocab: 0.5,
+  filler: 0.5,
+  intensity: 0.5,
+};
+// Per-rule overrides where the family band is wrong: the two epistemic adverbs
+// are noise, not a claim, and a plain bold label is how markdown bullets are
+// normally written.
+const SEVERITY_BY_RULE = {
+  "narration:first-person-epistemic": 0.25, // the flag half: honestly / frankly / to be straight
+  "fmt:bold-lead": 0.2,
+};
+
+function severityOf(rule) {
+  if (SEVERITY_BY_RULE[rule] !== undefined) return SEVERITY_BY_RULE[rule];
+  const family = rule.slice(0, rule.indexOf(":"));
+  return SEVERITY_BY_FAMILY[family] ?? 0.5;
+}
+
+// Measured curves. Each rises from `floor` at its trigger to 1.0 at `span` past
+// it, so a hit just over the line is a warning and a gross one is an error.
+const ramp = (over, floor, span) => Math.min(1, Math.max(0, floor + (1 - floor) * (over / span)));
+
+// A bullet past the limit: 91 words is barely an essay (0.50), 1.0 at four
+// times the limit (the corpus's 188-word firewood bullet scores 0.68, still a
+// warning; the error line is 193 words).
+const essaySeverity = (words) => words <= MAX_BULLET_WORDS ? 0 : ramp(words - MAX_BULLET_WORDS, 0.5, MAX_BULLET_WORDS * 3);
+// A block with n>2 bold spans: 3 is a warning, 5 an error, 1.0 at 6.
+const emphasisSeverity = (bolds) => bolds <= 2 ? 0 : ramp(bolds - 2, 0.5, 4);
+// The antithesis tic past its file threshold: 7 is a warning, 11+ an error.
+const antithesisSeverity = (n) => n <= ANTITHESIS_THRESHOLD ? 0 : ramp(n - ANTITHESIS_THRESHOLD, 0.5, ANTITHESIS_THRESHOLD);
+// A bolded sentence: 9 words is a warning, 1.0 at three times the limit (27).
+const leadSentenceSeverity = (words) => words <= MAX_LEAD_WORDS ? 0 : ramp(words - MAX_LEAD_WORDS, 0.5, MAX_LEAD_WORDS * 2);
+
+function classify(severity, th) {
+  if (severity >= th.failAt) return "error";
+  if (severity >= th.warnAt) return "warning";
+  return "info";
+}
+
+// ---- config ---------------------------------------------------------------
+
 function fail(msg, code = 2) {
   process.stderr.write("f slop: " + msg + "\n");
   process.exit(code);
@@ -211,18 +292,71 @@ const USAGE =
   "  f slop -            scan stdin\n" +
   "  f slop --fix [paths]  apply deterministic rewrites in place\n" +
   "  options: --all  --code  --json  --max n  --rules  -h\n" +
+  "           --warn-at t  (default 0.3)  --fail-at t  (default 0.7)  [0..1]\n" +
+  "           --strict  (warnings fail too)  --quiet-info (hide hits below warn-at)\n" +
+  "  thresholds: --warn-at/--fail-at > SLOP_WARN_AT/SLOP_FAIL_AT >\n" +
+  "              slop:{warnAt,failAt} in f.config.json (project walk-up, ~/.f) > default\n" +
+  "  severity: every hit carries 0..1; fixes are 1.0; flagged rules measure:\n" +
+  "            essay-in-a-bullet 0.5..1 by word count, antithesis-tic 0.5..1 by\n" +
+  "            count, emphasis-inflation 0.5..1 by bold spans, bold-lead-sentence\n" +
+  "            0.5..1 by words, lexicon words by family (pomp .5, hype .35, …)\n" +
+  "  verdict:  >= fail-at = error (exit 1) · >= warn-at = warning · below = info\n" +
   "  fixable: phrase subs (em-dashes→' - ', belt-and-braces→redundant, …),\n" +
-  "           chatbot-residue and narration sentence cuts, decorative emoji\n" +
+  "           chatbot-residue and narration sentence cuts, decorative emoji (all 1.0)\n" +
   "  flag-only: hype vocab (seamless, 'final boss', …), verification and\n" +
   "             decision theatre, meta-lessons, agent-note syntax leaks,\n" +
   "             bold-lead bullets, emphasis inflation, essays in bullets,\n" +
   "             the ', not X' tic (once per file, past a threshold)\n" +
+  "  --fix applies only action=fix hits with severity >= fail-at\n" +
   "  skipped:  leak rule is silent under a bot/agent memory tree\n" +
-  "  exit: 0 clean · 1 slop found · 2 usage error\n";
+  "  exit: 0 clean/warnings-only · 1 error (or remaining after --fix) · 2 usage error\n";
+
+// f.config.json convention in this bucket: project walk-up from cwd (8 levels),
+// then the global ~/.f/f.config.json. A malformed file is ignored, not fatal.
+function configThresholds() {
+  const read = (p) => {
+    try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; }
+  };
+  const from = (d) => (d && d.slop && typeof d.slop === "object" ? d.slop : null);
+  let dir = process.cwd();
+  for (let i = 0; i < 8; i++) {
+    const s = from(read(path.join(dir, "f.config.json")));
+    if (s) return s;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return from(read(path.join(process.env.HOME ?? "", ".f", "f.config.json"))) ?? {};
+}
+
+function parseThreshold(raw, name) {
+  const n = Number(raw);
+  if (raw === null || raw === undefined || raw === "" || !Number.isFinite(n) || n < 0 || n > 1) {
+    fail(`${name} must be a number in [0, 1], got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+// Resolution order is flag > env > config > default, each level validated, and
+// a warn threshold above the fail threshold is refused rather than silently
+// giving every warning the error verdict.
+function resolveThresholds(flags) {
+  const cfg = configThresholds();
+  const pick = (flagName, envName, cfgKey, def) => {
+    if (flags[flagName] !== undefined) return parseThreshold(flags[flagName], `--${flagName}`);
+    if (process.env[envName] !== undefined && process.env[envName] !== "") return parseThreshold(process.env[envName], envName);
+    if (cfg[cfgKey] !== undefined) return parseThreshold(cfg[cfgKey], `slop.${cfgKey}`);
+    return def;
+  };
+  const warnAt = pick("warn-at", "SLOP_WARN_AT", "warnAt", DEFAULT_WARN_AT);
+  const failAt = pick("fail-at", "SLOP_FAIL_AT", "failAt", DEFAULT_FAIL_AT);
+  if (warnAt > failAt) fail(`--warn-at (${warnAt}) must not exceed --fail-at (${failAt})`);
+  return { warnAt, failAt };
+}
 
 function parseArgv(argv) {
   const flags = {}, pos = [];
-  const bools = new Set(["fix", "all", "code", "json", "rules", "help", "h"]);
+  const bools = new Set(["fix", "all", "code", "json", "rules", "help", "h", "strict", "quiet-info"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") { pos.push(...argv.slice(i + 1)); break; }
@@ -325,10 +459,11 @@ function scanLine(line, lineNo, opts = {}) {
   let out = line;
   const skipLeaks = !!opts.memoryTree;
 
+  // Deterministic rewrites are "a hard one": severity 1.0, applied as before.
   for (const [rule, re, repl] of SUBS) {
     re.lastIndex = 0;
     for (const m of matches(re, out)) {
-      hits.push({ line: lineNo, rule, text: m[0].trim() || m[0], action: "fix", fix: keepCase(m[0], typeof repl === "function" ? repl(m[0].toLowerCase()) : repl) });
+      hits.push({ line: lineNo, rule, text: m[0].trim() || m[0], action: "fix", severity: 1, fix: keepCase(m[0], typeof repl === "function" ? repl(m[0].toLowerCase()) : repl) });
     }
     out = out.replace(re, (x) => keepCase(x, repl));
   }
@@ -336,7 +471,7 @@ function scanLine(line, lineNo, opts = {}) {
   for (const [rule, re] of DELS) {
     const m = out.match(re);
     if (!m) continue;
-    hits.push({ line: lineNo, rule, text: m[0], action: "fix", fix: "(cut sentence)" });
+    hits.push({ line: lineNo, rule, text: m[0], action: "fix", severity: 1, fix: "(cut sentence)" });
     const [s, e] = sentenceSpan(out, m.index, m.index + m[0].length);
     out = out.slice(0, s) + out.slice(e);
   }
@@ -344,12 +479,14 @@ function scanLine(line, lineNo, opts = {}) {
   if (EMOJI_RE.test(out)) {
     EMOJI_RE.lastIndex = 0;
     const m = out.match(EMOJI_RE);
-    hits.push({ line: lineNo, rule: "fmt:emoji", text: m.join(""), action: "fix", fix: "(strip)" });
+    hits.push({ line: lineNo, rule: "fmt:emoji", text: m.join(""), action: "fix", severity: 1, fix: "(strip)" });
     out = out.replace(EMOJI_RE, "");
   }
 
   for (const [rule, re] of FLAGS) {
-    for (const m of matches(re, out)) hits.push({ line: lineNo, rule, text: m[0].trim(), action: "flag" });
+    // A flag carries a severity and never a `fix`: it is action "flag", so the
+    // report prints no arrow and --fix never touches it.
+    for (const m of matches(re, out)) hits.push({ line: lineNo, rule, text: m[0].trim(), action: "flag", severity: severityOf(rule) });
   }
 
   // The two bold-lead rules split the line's leading bold and never both fire.
@@ -361,10 +498,11 @@ function scanLine(line, lineNo, opts = {}) {
   {
     const lead = (leadBold(out) ?? "").trim();
     if (lead) {
-      const isLabel = /[:：]\s*$/.test(lead) || wordCount(lead) <= MAX_LEAD_WORDS;
+      const n = wordCount(lead);
+      const isLabel = /[:：]\s*$/.test(lead) || n <= MAX_LEAD_WORDS;
       hits.push(isLabel
-        ? { line: lineNo, rule: "fmt:bold-lead", text: "- **" + lead + "**", action: "flag" }
-        : { line: lineNo, rule: "fmt:bold-lead-sentence", text: "**" + lead + "**", action: "flag" });
+        ? { line: lineNo, rule: "fmt:bold-lead", text: "- **" + lead + "**", action: "flag", severity: severityOf("fmt:bold-lead") }
+        : { line: lineNo, rule: "fmt:bold-lead-sentence", text: "**" + lead + "**", action: "flag", severity: leadSentenceSeverity(n) });
     }
   }
 
@@ -390,7 +528,7 @@ function scanLine(line, lineNo, opts = {}) {
 function blockFlags(block, lineNo) {
   const hits = [];
   const bolds = (block.replace(/`[^`]*`/g, "").match(/\*\*[^*]+\*\*/g) ?? []).length;
-  if (bolds > 2) hits.push({ line: lineNo, rule: "fmt:emphasis-inflation", text: `${bolds} bold spans in one block`, action: "flag" });
+  if (bolds > 2) hits.push({ line: lineNo, rule: "fmt:emphasis-inflation", text: `${bolds} bold spans in one block`, action: "flag", severity: emphasisSeverity(bolds) });
   return hits;
 }
 
@@ -414,7 +552,7 @@ function blockFlagsForFile(text) {
       if (!UNORDERED_BULLET.test(block[k])) continue;
       const n = wordCount(block[k].replace(/^\s*(?:[-*+]|\d+\.)\s+/, "").trim());
       if (n > MAX_BULLET_WORDS) {
-        hits.push({ line: i + 1 + k, rule: "fmt:essay-in-a-bullet", text: `${n} words on one bullet line`, action: "flag" });
+        hits.push({ line: i + 1 + k, rule: "fmt:essay-in-a-bullet", text: `${n} words on one bullet line`, action: "flag", severity: essaySeverity(n) });
       }
     }
   }
@@ -509,7 +647,7 @@ function scanText(text, opts = {}) {
   if (text.endsWith("\n") && !text2.endsWith("\n")) text2 += "\n";
   const tics = countTics(text);
   if (tics > ANTITHESIS_THRESHOLD) {
-    allHits.push({ line: 0, rule: "fmt:antithesis-tic", text: `${tics} × "X, not Y" in this file (threshold ${ANTITHESIS_THRESHOLD})`, action: "flag", fileLevel: true });
+    allHits.push({ line: 0, rule: "fmt:antithesis-tic", text: `${tics} × "X, not Y" in this file (threshold ${ANTITHESIS_THRESHOLD})`, action: "flag", severity: antithesisSeverity(tics), fileLevel: true });
   }
   return { hits: allHits, fixed: changed ? text2 : null };
 }
@@ -556,6 +694,39 @@ function discover(pos, flags) {
   return files.filter((f) => { try { return extRe.test(f) && statSync(f).isFile(); } catch { return false; } });
 }
 
+// ---- rules table ---------------------------------------------------------
+
+// The block-level rules are properties of a block or of the line's leading bold,
+// so they are not entries in FLAGS; --rules still has to list them or it lies
+// about what the scan does. Each entry carries a probe (the smallest hit the
+// rule can produce) and whether it ramps, so the row and the hit line agree.
+const BLOCK_RULES = [
+  ["fmt:bold-lead", () => SEVERITY_BY_RULE["fmt:bold-lead"], false],
+  ["fmt:bold-lead-sentence", () => leadSentenceSeverity(MAX_LEAD_WORDS + 1), true],
+  ["fmt:emphasis-inflation", () => emphasisSeverity(3), true],
+  ["fmt:essay-in-a-bullet", () => essaySeverity(MAX_BULLET_WORDS + 1), true],
+  ["fmt:antithesis-tic", () => antithesisSeverity(ANTITHESIS_THRESHOLD + 1), true],
+];
+
+// --rules output: name<TAB>action<TAB>severity-range. A fix is a constant 1.0;
+// a flag is a band ("0.5") or a ramp ("0.5..1"); the same value the hit prints.
+function rulesTable() {
+  const seen = new Map();
+  const add = (r, action) => { if (!seen.has(r)) seen.set(r, action); };
+  for (const [r] of SUBS) add(r, "fix");
+  for (const [r] of DELS) add(r, "fix");
+  add("fmt:emoji", "fix");
+  for (const [r] of FLAGS) add(r, "flag");
+  for (const [r] of BLOCK_RULES) add(r, "flag");
+  const r2 = (x) => Number(x.toFixed(2)); // the row and the hit line agree at 2dp
+  return [...seen].map(([name, action]) => {
+    if (action === "fix") return `${name}\tfix\t1`;
+    const block = BLOCK_RULES.find(([n]) => n === name);
+    const lo = block ? block[1]() : severityOf(name);
+    return `${name}\tflag\t${r2(lo)}${block && block[2] ? "..1" : ""}`;
+  }).join("\n") + "\n";
+}
+
 // ---- run -----------------------------------------------------------------
 
 export function register(_ctx) {
@@ -566,21 +737,10 @@ export function register(_ctx) {
     run: (argv, _args) => {
       const { flags, pos } = parseArgv(Array.isArray(argv) ? argv : []);
       if (flags.help) { process.stdout.write(USAGE); return; }
-      if (flags.rules) {
-        const seen = new Set();
-        const emit = (r, kind) => { if (!seen.has(r)) { seen.add(r); process.stdout.write(r + "\t" + kind + "\n"); } };
-        for (const [r] of SUBS) emit(r, "fix");
-        for (const [r] of DELS) emit(r, "fix");
-        process.stdout.write("fmt:emoji\tfix\n");
-        for (const [r] of FLAGS) emit(r, "flag");
-        // The four formatting rules below are properties of a block or of the
-        // line's leading bold, so they are not entries in FLAGS; list them here
-        // or `--rules` lies about what the scan does.
-        for (const r of ["fmt:bold-lead", "fmt:bold-lead-sentence", "fmt:emphasis-inflation", "fmt:essay-in-a-bullet", "fmt:antithesis-tic"]) process.stdout.write(r + "\tflag\n");
-        return;
-      }
+      if (flags.rules) { process.stdout.write(rulesTable()); return; }
       const max = Number(flags.max ?? 25);
       if (!Number.isInteger(max) || max < 1) fail("--max must be a positive integer");
+      const th = resolveThresholds(flags);
 
       const stdin = pos.length === 1 && pos[0] === "-";
       if (stdin && flags.fix) fail("--fix cannot rewrite stdin");
@@ -602,60 +762,91 @@ export function register(_ctx) {
 
       const results = targets.map((t) => {
         const memoryTree = MEMORY_TREE.test(path.resolve(t.name));
-        const { hits, fixed } = scanText(t.text, { memoryTree });
-        if (flags.fix && fixed !== null && t.name !== "<stdin>") {
-          writeFileSync(t.name, fixed);
-        }
-        return { name: t.name, hits, fixed: flags.fix ? fixed !== null : false };
+        const scanned = scanText(t.text, { memoryTree });
+        const fixed = scanned.fixed;
+        // --fix applies only a hit whose action is fix AND whose severity clears
+        // the fail threshold. Every deterministic rewrite is 1.0, so it always
+        // qualifies; a hypothetical measured fix below failAt is reported, left
+        // in place, and counted as its class.
+        const writable = flags.fix && fixed !== null && t.name !== "<stdin>";
+        if (writable) writeFileSync(t.name, fixed);
+        const hits = scanned.hits.map((h) => ({ ...h, level: classify(h.severity, th) }));
+        return { name: t.name, hits, fixed: flags.fix ? fixed !== null : false, wrote: writable };
       });
 
-      const total = results.reduce((n, r) => n + r.hits.length, 0);
-      const fixable = results.reduce((n, r) => n + r.hits.filter((h) => h.action === "fix").length, 0);
-      // One partition of every hit, so the summary adds up by construction:
-      // `applied` is what the run wrote, `immutable` is what it may never write,
-      // `flagged` is what a human decides. A scan run applies nothing, so the
-      // applied bucket is empty by definition there.
-      const applied = (r) => (r.fixed ? r.hits.filter((h) => h.action === "fix" && !h.immutable).length : 0);
-      const immutable = (r) => (flags.fix ? r.hits.filter((h) => h.action === "fix" && h.immutable).length : 0);
-      const flagged = (r) => (r.fixed ? r.hits.filter((h) => h.action === "flag").length : r.hits.filter((h) => !h.immutable).length);
+      const all = results.flatMap((r) => r.hits.map((h) => ({ ...h, name: r.name })));
+      const nError = all.filter((h) => h.level === "error").length;
+      const nWarning = all.filter((h) => h.level === "warning").length;
+      const nInfo = all.filter((h) => h.level === "info").length;
+      const fixable = all.filter((h) => h.action === "fix").length;
+      const shown = (h) => !flags["quiet-info"] || h.level !== "info";
+
+      // Per-file tally: what the run wrote, what it may never write, and the
+      // error/warning split that drives the exit code. One partition, so the
+      // summary adds up by construction.
       const sum = (fn) => results.reduce((n, r) => n + fn(r), 0);
-      const nApplied = sum(applied), nImmutable = sum(immutable), nFlagged = sum(flagged);
-      // A file the run did not write, with hits it refused to rewrite: the
-      // "(fixed)" mark would claim a repair that never happened.
+      const nApplied = flags.fix
+        ? sum((r) => (r.wrote ? r.hits.filter((h) => h.action === "fix" && !h.immutable && h.severity >= th.failAt).length : 0))
+        : 0;
+      // Hits --fix did not apply: flag-only left for a human, immutable hits in
+      // frontmatter, and any fix held back for sitting below fail-at.
+      const nNotFixed = flags.fix ? all.filter((h) => !(h.action === "fix" && !h.immutable && h.severity >= th.failAt)).length : 0;
+      const nImmutable = flags.fix ? sum((r) => r.hits.filter((h) => h.action === "fix" && h.immutable).length) : 0;
+      const nRemaining = all.filter((h) => h.level === "error" || (flags.strict && h.level === "warning")).length;
       const untouchedButRefused = (r) => !r.fixed && r.hits.some((h) => h.immutable && h.action === "fix");
 
       if (flags.json) {
-        process.stdout.write(JSON.stringify(results.filter((r) => r.hits.length), null, 1) + "\n");
+        const out = results.filter((r) => r.hits.length).map((r) => ({
+          name: r.name,
+          fixed: r.fixed,
+          score: r.hits.reduce((m, h) => Math.max(m, h.severity), 0),
+          hits: r.hits,
+        }));
+        process.stdout.write(JSON.stringify(out, null, 1) + "\n");
       } else {
         for (const r of results) {
-          if (!r.hits.length) continue;
+          const vis = r.hits.filter(shown);
+          if (!vis.length) continue;
           process.stdout.write(r.name + (r.fixed ? "  (fixed)" : flags.fix && untouchedButRefused(r) ? "  (frontmatter: not rewritten)" : "") + "\n");
-          for (const h of r.hits.slice(0, max)) {
+          for (const h of vis.slice(0, max)) {
             const t = h.text.length > 50 ? h.text.slice(0, 47) + "…" : h.text;
             const where = h.fileLevel ? "  -" : String(h.line).padStart(4);
-            process.stdout.write(`  ${where}  ${h.rule}  "${t}"${h.action === "fix" ? (flags.fix && !r.name.startsWith("<stdin>") ? "" : "  → " + h.fix) : ""}\n`);
+            const sev = h.severity.toFixed(2);
+            // The arrow is printed only for an action=fix hit that --fix would
+            // apply: a scan shows it, a --fix run that wrote the file does not.
+            // A flag has no fix field and never gets an arrow.
+            const arrow = h.action === "fix" && !(flags.fix && r.wrote) ? "  → " + h.fix : "";
+            process.stdout.write(`  ${where}  ${h.rule}  ${sev}  "${t}"${arrow}\n`);
           }
-          if (r.hits.length > max) process.stdout.write(`       +${r.hits.length - max} more\n`);
+          if (vis.length > max) process.stdout.write(`       +${vis.length - max} more\n`);
         }
-        if (!total) process.stdout.write("clean — no slop in " + targets.length + " file" + (targets.length === 1 ? "" : "s") + "\n");
+        const filesHit = results.filter((r) => r.hits.some(shown)).length;
+        const tally = `${nError} error${nError === 1 ? "" : "s"} · ${nWarning} warning${nWarning === 1 ? "" : "s"} · ${nInfo} info`;
+        if (!all.length) process.stdout.write("clean — no slop in " + targets.length + " file" + (targets.length === 1 ? "" : "s") + "\n");
+        else if (!all.some(shown)) process.stdout.write(`0 errors · 0 warnings · ${nInfo} info hidden (--quiet-info)\n`);
         else if (flags.fix) {
-          process.stdout.write(`${total} hits · ${nApplied} fixed · ${nFlagged} flag-only left${nImmutable ? ` · ${nImmutable} in frontmatter (not rewritten)` : ""}\n`);
+          process.stdout.write(`${all.length} hits · ${nApplied} fixed · ${nNotFixed} not fixed · ${tally}${nImmutable ? ` · ${nImmutable} in frontmatter (not rewritten)` : ""}\n`);
         } else {
-          process.stdout.write(`${total} hits in ${results.filter((r) => r.hits.length).length} file${results.filter((r) => r.hits.length).length === 1 ? "" : "s"} · ${fixable} fixable (--fix)\n`);
+          process.stdout.write(`${tally} in ${filesHit} file${filesHit === 1 ? "" : "s"} · ${fixable} fixable (--fix)\n`);
         }
       }
 
-      // A hit inside the immutable region is one the run could not act on, so it
-      // keeps the exit code at 1: --fix must not report a clean sweep over prose
-      // a human still has to look at.
-      const remaining = flags.fix ? nFlagged + nImmutable : total;
-      process.exit(remaining > 0 ? 1 : 0);
+      // Warnings only fail with --strict. An immutable hit (frontmatter) keeps
+      // exit 1 after --fix: --fix must not report a clean sweep over prose a
+      // human still has to look at.
+      process.exit(nRemaining + nImmutable > 0 ? 1 : 0);
     },
   };
 }
 // Test seam: the rules are data, so a test can assert a regex matches the
 // sentence that motivated it without spawning the CLI per case.
-export const RULES = { SUBS, DELS, FLAGS, scanText, ANTITHESIS_RES, MEMORY_TREE, MAX_LEAD_WORDS, MAX_BULLET_WORDS, ANTITHESIS_THRESHOLD };
+export const RULES = {
+  SUBS, DELS, FLAGS, scanText, ANTITHESIS_RES, MEMORY_TREE, MAX_LEAD_WORDS, MAX_BULLET_WORDS, ANTITHESIS_THRESHOLD,
+  // severity seam: the measurement functions and the threshold classifier
+  severityOf, essaySeverity, emphasisSeverity, antithesisSeverity, leadSentenceSeverity, classify, ramp,
+  DEFAULT_WARN_AT, DEFAULT_FAIL_AT, SEVERITY_BY_FAMILY, SEVERITY_BY_RULE, parseThreshold, resolveThresholds, configThresholds,
+};
 export const blockLevelHits = blockFlagsForFile;
+export { classify, severityOf, resolveThresholds };
 
 export default { register };

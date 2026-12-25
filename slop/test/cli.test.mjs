@@ -66,11 +66,34 @@ test("exit 1 when a file has narration slop, and the rule name is printed", () =
   assert.match(r.out, /narration:first-person-epistemic/);
 });
 
-test("exit 1 on flag-only hits, because a gate has to be able to fail on them", () => {
+test("a flagged hit below fail-at is a WARNING: printed, exit 0, and --strict fails it", () => {
+  // An 11-word bolded sentence: past MAX_LEAD_WORDS (8), so the rule fires, but
+  // the ramp puts it at 0.5 + 0.5*(3/16) = 0.59 — a warning under the defaults
+  // (warn 0.3 / fail 0.7), not an error. This is the graded verdict Kenny asked
+  // for: a single mild tell no longer reddens the gate on its own.
   const p = write("flag.md", "- **The fireplace does not work at all this winter.** Plan the evenings around the stove.\n");
   const r = run([p]);
-  assert.match(r.out, /fmt:bold-lead-sentence/);
-  assert.equal(r.code, 1, "flag-only hits are still hits for a CI gate");
+  assert.match(r.out, /fmt:bold-lead-sentence/, r.out);
+  assert.match(r.out, /\d+\.\d\d/, "the hit line prints the severity");
+  assert.match(r.out, /0 errors · 1 warning/, r.out);
+  assert.equal(r.code, 0, "a warning alone does not fail the run");
+  const strict = run(["--strict", p]);
+  assert.match(strict.out, /fmt:bold-lead-sentence/, strict.out);
+  assert.equal(strict.code, 1, "--strict makes a warning fail");
+  // The same hit with a fail threshold it clears is an error and fails by default.
+  const low = run(["--fail-at", "0.5", p]);
+  assert.match(low.out, /1 error/, low.out);
+  assert.equal(low.code, 1);
+});
+
+test("a strong tell is an error at the defaults and fails the run", () => {
+  // A long bolded sentence (26 words): 0.5 + 0.5*(18/16) -> clamped 1.0.
+  const sentence = Array.from({ length: 26 }, (_, i) => "word" + i).join(" ");
+  const p = write("strong.md", "- **" + sentence + "** rest.\n");
+  const r = run([p]);
+  assert.match(r.out, /fmt:bold-lead-sentence/, r.out);
+  assert.match(r.out, /1 error/, r.out);
+  assert.equal(r.code, 1);
 });
 
 test("exit 2 on usage errors, with the problem named on stderr", () => {
@@ -205,11 +228,15 @@ test("stdin is scanned and reported as <stdin>", () => {
 });
 
 test("--max caps printed hits without changing the verdict", () => {
-  const p = write("many.md", Array.from({ length: 30 }, (_, i) => `- item ${i} is seamless and robust`).join("\n") + "\n");
+  // 30 lines of hype words (0.35 each: warnings, not errors), so the verdict
+  // has to come from a real error to be distinguishable from "capped": one
+  // long bolded sentence (severity 1.0) supplies it.
+  const longLead = "- **" + Array.from({ length: 26 }, (_, i) => "word" + i).join(" ") + "** rest.";
+  const p = write("many.md", longLead + "\n" + Array.from({ length: 30 }, (_, i) => `- item ${i} is seamless and robust`).join("\n") + "\n");
   const capped = run(["--max", "3", p]);
-  // 30 lines × 2 hype words, minus the 3 printed: the cap reports what it hid,
-  // and the verdict must not depend on the cap.
-  assert.match(capped.out, /\+57 more/);
+  // 30 lines × 2 hype words + 1 lead, minus the 3 printed: the cap reports what
+  // it hid, and the verdict must not depend on the cap.
+  assert.match(capped.out, /\+58 more/);
   assert.equal(capped.code, 1);
   assert.equal(run(["--max", "300", p]).code, 1);
 });
