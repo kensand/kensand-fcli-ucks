@@ -741,14 +741,19 @@ export function listen(opts = {}) {
 }
 
 // ---- systemd ----
-// Absolute path for a command systemd must exec. `which`-style search of THIS
-// process's PATH (which is the shell that ran `install`, and has already proved it
-// can reach `f`), falling back to the name unchanged with a warning so the operator
-// sees why 203 happened instead of reading a silent journal.
-export function resolveEntry(entry) {
+// Absolute path for a command systemd must exec. `which`-style search of the PATH
+// it is given - normally the unit's own Environment=PATH - falling back to the name
+// unchanged with a warning so the operator sees why 203 happened instead of reading
+// a silent journal.
+//
+// `searchPath` is a parameter rather than a read of process.env so a caller can ask
+// about a specific PATH: unitText passes env.PATH, which is the only PATH the unit
+// will actually have. Searching a different PATH than the one written into the unit
+// could pick a binary the service itself cannot reach.
+export function resolveEntry(entry, searchPath = process.env.PATH) {
   const e = String(entry);
   if (e.includes("/")) return e;
-  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+  for (const dir of (searchPath || "").split(path.delimiter)) {
     if (!dir) continue;
     const p = path.join(dir, e);
     try {
@@ -775,7 +780,12 @@ export function unitText({ entry = DEFAULT_ENTRY, args = [], env = {} } = {}) {
   // from the service. Measured on this box: ExecStart=f wrote zero log lines and
   // `Environment=PATH=/home/.../bin:...` did not help. Environment=PATH is still
   // set, because the hook's own child (the orca CLI) does inherit it.
-  const exec = [resolveEntry(entry), "orca", "hook", "serve", ...args].map(shellQuote).join(" ");
+  // Resolve against the PATH the unit will have when it carries one: env.PATH is
+  // the Environment= line written below, and ExecStart must name a program that
+  // path can reach. Without env.PATH there is nothing else to go on, so fall back
+  // to this process's PATH (the shell that ran `install`).
+  const searchPath = typeof env.PATH === "string" && env.PATH ? env.PATH : process.env.PATH;
+  const exec = [resolveEntry(entry, searchPath), "orca", "hook", "serve", ...args].map(shellQuote).join(" ");
   const envLines = Object.entries(env)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `Environment=${k}=${v}`);

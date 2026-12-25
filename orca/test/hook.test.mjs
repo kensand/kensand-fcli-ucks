@@ -334,17 +334,32 @@ test("--filter refuses what it cannot evaluate", () => {
 // box, where the unit sat in auto-restart for a minute with an empty journal. So
 // ExecStart must name an absolute path.
 test("the unit runs serve through an absolute entry point", () => {
-  const t = hook.unitText({ entry: "f", args: ["--port", "7788", "--host", "127.0.0.1"], env: { PATH: "/usr/bin", ORCA_CLI_COMMAND: "/bin/orca" } });
-  const exec = t.match(/^ExecStart=(.*)$/m)[1];
-  assert.ok(exec.startsWith("/"), `ExecStart must be an absolute path, got: ${exec}`);
-  assert.ok(exec.endsWith("f orca hook serve --port 7788 --host 127.0.0.1"), exec);
-  assert.ok(/\/f / .test(exec), `the resolved program must be 'f': ${exec}`);
-  assert.match(t, /^Environment=PATH=\/usr\/bin$/m, "PATH is still exported for the hook's own child");
-  assert.match(t, /^Restart=on-failure$/m);
-  assert.match(t, /^StandardOutput=journal$/m);
-  assert.match(t, /^WantedBy=default\.target$/m);
-  assert.match(t, /^Environment=ORCA_CLI_COMMAND=\/bin\/orca$/m, "the wake binary must be pinned in the unit");
-  assert.ok(t.indexOf("[Service]") < t.indexOf("ExecStart="));
+  // The unit's Environment=PATH is the PATH systemd will give the service, so that
+  // is the PATH a bare `f` has to be resolvable in for ExecStart to be a real
+  // program. Put an executable `f` in a temp dir and name it: without one, no PATH
+  // in this test resolves `f`, and the only honest answer is the unresolved-name
+  // warning (asserted in the next test). This box owns a temp bin so the test
+  // passes on a CI runner that has no `f` installed at all.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "f-orca-hook-bin-"));
+  const fbin = path.join(bin, "f");
+  fs.writeFileSync(fbin, "#!/bin/sh\nexit 0\n");
+  fs.chmodSync(fbin, 0o755);
+  try {
+    const t = hook.unitText({ entry: "f", args: ["--port", "7788", "--host", "127.0.0.1"], env: { PATH: bin, ORCA_CLI_COMMAND: "/bin/orca" } });
+    const exec = t.match(/^ExecStart=(.*)$/m)[1];
+    assert.ok(exec.startsWith("/"), `ExecStart must be an absolute path, got: ${exec}`);
+    assert.equal(exec, `${fbin} orca hook serve --port 7788 --host 127.0.0.1`);
+    assert.ok(exec.endsWith("f orca hook serve --port 7788 --host 127.0.0.1"), exec);
+    assert.ok(/\/f /.test(exec), `the resolved program must be 'f': ${exec}`);
+    assert.match(t, new RegExp(`^Environment=PATH=${bin}$`, "m"), "PATH is still exported for the hook's own child");
+    assert.match(t, /^Restart=on-failure$/m);
+    assert.match(t, /^StandardOutput=journal$/m);
+    assert.match(t, /^WantedBy=default\.target$/m);
+    assert.match(t, /^Environment=ORCA_CLI_COMMAND=\/bin\/orca$/m, "the wake binary must be pinned in the unit");
+    assert.ok(t.indexOf("[Service]") < t.indexOf("ExecStart="));
+  } finally {
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
 });
 
 // An ExecStart path with a space is a systemd word-split boundary: an unquoted
