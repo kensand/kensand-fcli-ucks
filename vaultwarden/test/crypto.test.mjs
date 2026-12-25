@@ -87,6 +87,16 @@ const symBlob = Buffer.concat([symmetricKey, macKey]);
 // this one is pinned to server-observed bytes.
 const profileKey = refEncrypt(symBlob, stretched.enc, stretched.mac);
 
+// A type-1 (unauthenticated) envelope used to be random bytes, so the opt-in
+// decrypt assertion below relied on PKCS#7 padding being invalid — a ~1/256
+// chance of valid padding made the suite flake RED in CI run 51623679022.
+// Build the CBC ciphertext over one zero block with auto-padding OFF: decrypting
+// it with `symmetricKey` can never have valid padding, on any run.
+const legacyIv = crypto.randomBytes(16);
+const legacyCipher = crypto.createCipheriv("aes-256-cbc", symmetricKey, legacyIv);
+legacyCipher.setAutoPadding(false);
+const legacyCt = Buffer.concat([legacyCipher.update(Buffer.alloc(16)), legacyCipher.final()]);
+
 const vault = {
   profile: { id: "user-1", key: profileKey, privateKey: null },
   ciphers: [
@@ -115,7 +125,7 @@ const vault = {
     },
     { // legacy type-1 ciphertext (no MAC) -> must be refused by default
       id: "cipher-legacy", type: 1, name: refEncrypt("legacy item", symmetricKey, macKey),
-      login: { username: `1.${b64(crypto.randomBytes(16))}|${b64(crypto.randomBytes(32))}`, uris: [] }, fields: [],
+      login: { username: `1.${b64(legacyIv)}|${b64(legacyCt)}`, uris: [] }, fields: [],
     },
   ],
 };
@@ -288,8 +298,9 @@ await t("tampered ciphertext is rejected (flip one ct byte)", () => {
 await t("type-1 (no MAC) ciphertext is refused by default, allowed on request", () => {
   const legacy = vault.ciphers.find((c) => c.id === "cipher-legacy");
   assert.throws(() => C.decryptString(legacy.login.username, { encKey: symmetricKey, macKey }), /no integrity tag/);
-  // With the opt-in flag it must at least not claim MAC failure (it will still
-  // fail to decrypt meaningfully because we never knew the type-1 key).
+  // With the opt-in flag it reaches CBC decryption; the fixture's padding is
+  // deterministically invalid, so it throws a padding/decrypt error — never a
+  // rare false GREEN from random bytes happening to end in valid padding.
   assert.throws(
     () => C.decryptString(legacy.login.username, { encKey: symmetricKey, macKey }, { allowUnauthenticated: true }),
     /bad decrypt|wrong final block length|invalid|unsupported/i,
