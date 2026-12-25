@@ -23,12 +23,83 @@ f slop -                 scan stdin
 f slop --fix [paths...]  apply deterministic fixes in place
 f slop --all             whole repo (git ls-files), not just changed files
 f slop --code            also scan source files (comments)
-f slop --json            machine-readable hits
-f slop --rules           list rule names (fix|flag)
+f slop --json            machine-readable hits (each hit carries severity)
+f slop --rules           list rule names (action and severity range)
+f slop --warn-at t       warn threshold 0..1 (default 0.3)
+f slop --fail-at t       error threshold 0..1 (default 0.7)
+f slop --strict          warnings fail the run too (exit 1)
+f slop --quiet-info      hide hits below warn-at
 ```
 
-Exit codes: 0 clean · 1 slop found (or flag-only left after `--fix`) · 2
-usage error — usable as a pre-commit/CI gate.
+Exit codes: 0 clean (or warnings only) · 1 an error hit (>= fail-at), or any
+remaining after `--fix` · 2 usage error — usable as a pre-commit/CI gate.
+
+## Severity, and the two thresholds
+
+Every hit carries a measurement in **[0, 1]** — a rule is not a boolean any
+more. A **fix** is a hard one: severity **1.0**, applied exactly as it always
+was. A **flag** is measured, so the gate can tell a strong tell from a mild one.
+The thresholds classify the hit:
+
+| severity | class | effect |
+|---|---|---|
+| `>= failAt` (0.7) | **error** | fails the run (exit 1) |
+| `>= warnAt` (0.3) | **warning** | printed, exit 0 by itself |
+| `< warnAt` | **info** | printed by default; hidden by `--quiet-info` |
+
+Resolution order for each threshold: `--warn-at` / `--fail-at` flag → env
+`SLOP_WARN_AT` / `SLOP_FAIL_AT` → `slop: { warnAt, failAt }` in `f.config.json`
+(project walk-up from cwd, then `~/.f/f.config.json`) → default (0.3 / 0.7). A
+`warnAt` above `failAt` is refused as a usage error. `--strict` makes warnings
+fail (exit 1); without it a warning-only file exits 0.
+
+### Severity table (defaults)
+
+| rule | action | severity | by default (warn .3 / fail .7) |
+|---|---|---|---|
+| every SUB/DEL/emoji fix | fix | 1.0 | error |
+| `pomp:*` lexicon flags | flag | 0.5 | warning |
+| `hype:*` | flag | 0.35 | warning |
+| `narration:*` flags (`provenance`, `decision-theatre`, `meta-lesson`) | flag | 0.5 | warning |
+| `narration:first-person-epistemic` (the adverb half: honestly/frankly) | flag | 0.25 | info |
+| `leak:agent-note-syntax` | flag | 0.5 | warning |
+| `fmt:bold-lead` (a label: short or colon-terminated) | flag | 0.2 | info |
+| `fmt:bold-lead-sentence` | flag | 0.53..1 (by words) | warning at 9 words, error past 14 |
+| `fmt:emphasis-inflation` | flag | 0.63..1 (by bold spans) | warning at 3, error at 4+ bold spans |
+| `fmt:essay-in-a-bullet` | flag | 0.5..1 (by words) | warning at 91 words, error at ~200 |
+| `fmt:antithesis-tic` | flag | 0.58..1 (by count past 6) | warning at 7, error at 9+ tics |
+
+The measured curves each rise from a floor at the trigger to 1.0 at the top of
+its span (`essaySeverity`, `emphasisSeverity`, `antithesisSeverity`,
+`leadSentenceSeverity` in `index.js`), so a hit just over the line is a warning
+and a gross one tips into an error.
+
+Note the deliberate default shift from the old binary gate: a single mild flag
+(hype 0.35, a pomp word 0.5) is now a **warning**, not an error, and exits 0 by
+itself; a fix (1.0) and any gross measurement are **errors** (exit 1). This is
+the graded behaviour the ticket asked for — pass `--strict` to restore "any
+flag fails".
+
+`--fix` applies only an **action=fix** hit whose severity is `>= failAt`. Every
+deterministic rewrite is 1.0, so it always applies and behaves identically to
+before. A flag has no `fix` field at all: it never prints a `→` arrow and is
+never rewritten, in scan or in `--fix`. A fixable hit below `failAt` (none exist
+today — all fixes are 1.0) would be reported, left in place, and counted as
+`not fixed`.
+
+### Output shape
+
+- each hit line: `  <line>  <rule>  <severity>  "<text>"` (plus ` → <fix>` only
+  for an action=fix hit the scan would apply); severity shown to 2dp, e.g.
+  `fmt:essay-in-a-bullet  1.00  "…"` or `hype:seamless  0.35  "seamless"`.
+- scan summary: `N errors · M warnings · K info in F files · X fixable (--fix)`.
+- `--fix` summary: `T hits · A fixed · U not fixed · N errors · M warnings · K info`
+  (plus `· Y in frontmatter (not rewritten)` when the region held hits).
+- `--json`: each file object has `name`, `fixed`, `score` (= max hit severity),
+  and `hits`; each hit carries `severity` and `level` (`error|warning|info`), and
+  a flag hit has no `fix` key.
+- `--rules`: `name<TAB>action<TAB>severity` — action `fix` with `1`, or `flag`
+  with a band (`0.35`) or a ramp (`0.5..1`).
 
 ## What --fix does (deterministic)
 

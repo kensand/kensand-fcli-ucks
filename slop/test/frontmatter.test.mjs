@@ -72,7 +72,7 @@ test("--fix leaves the frontmatter region byte-identical when it fixes the body"
   // and none of the guards above notice when it is the line that vanishes.
   assert.equal(after.split("\n")[0], "---", "opening delimiter dropped");
   assert.equal(r.code, 1, "the refused region hit keeps the verdict at 1");
-  assert.match(r.out, /2 fixed · 0 flag-only left · 1 in frontmatter \(not rewritten\)/, r.out);
+  assert.match(r.out, /3 hits · 2 fixed · 1 not fixed · 3 errors · 0 warnings · 0 info · 1 in frontmatter \(not rewritten\)/, r.out);
 });
 
 test("--fix does not rewrite a file whose only slop is inside frontmatter", () => {
@@ -107,7 +107,7 @@ test("--fix still rewrites a file with no frontmatter region", () => {
   const p2 = write("plain-first.md", first);
   const r2 = run(["--fix", p2]);
   assert.equal(fs.readFileSync(p2, "utf8"), "Use this headline.\n\nBody copy is fine.\n", "line 1 of a plain file is prose:\n" + fs.readFileSync(p2, "utf8"));
-  assert.match(r2.out, /1 hits · 1 fixed · 0 flag-only left/, `plain file miscounted as frontmatter:\n${r2.out}`);
+  assert.match(r2.out, /1 hits · 1 fixed · 0 not fixed · 1 error · 0 warnings · 0 info/, `plain file miscounted as frontmatter:\n${r2.out}`);
 });
 
 test("--fix keeps every line of the region, delimiters and blank lines, on any fix", () => {
