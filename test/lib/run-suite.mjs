@@ -194,7 +194,7 @@ export function runSuiteMain(cfg) {
         counts.broken += tap.fail + tap.cancelled + tap.todo;
       }
       process.stdout.write(
-        `SUITE FAILED: ${f} (status ${r.status}, signal ${r.signal}${tap && tap.fail ? `, ${tap.fail} failing test(s)` : ""})\n`,
+        `SUITE FAILED: ${f} (status ${r.status}, signal ${r.signal}${r.error ? `, ${r.error.code ?? r.error.message}` : ""}${tap && tap.fail ? `, ${tap.fail} failing test(s)` : ""})\n`,
       );
       continue;
     }

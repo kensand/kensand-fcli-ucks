@@ -27,4 +27,14 @@ main({
   // The root guards import nothing beyond node: and ./lib, so there is no install
   // gap possible here and no suite that may skip.
   deps: [],
+  // The shared runner defaults to 120 s per test FILE, which is right for a uck's
+  // suites but wrong here: these guards are meta-runners that spawn the root runner
+  // themselves, so their wall time is several uck-suite runs. #68 cut the unfiltered
+  // nested runs down to one, but CI run 51623679022 still hit the 120 s kill at
+  // 16:25:43 (step total 259 s minus 137 s of printed suite durations = 122 s in
+  // missing-dep-contract.test.mjs). Node's --test catches SIGTERM and exits 1, so
+  // the row printed `status 1, signal null` with only its 15-byte TAP header; the
+  // parent root runner already allows 900 s for this `test` runner, so match it
+  // here instead of hiding a 7.5x tighter bound inside the child.
+  timeout: 900000,
 });
