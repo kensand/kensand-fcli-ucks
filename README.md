@@ -61,3 +61,34 @@ A uck with deps that is missing them says so and names the exact command rather
 than throwing a bare `ERR_MODULE_NOT_FOUND` — `fj/test/run-all.mjs` prechecks the
 Forgejo SDK before spawning any suite, and `fj` itself reports the install remedy
 when its SDK cannot load. Same rule `web-access` already follows.
+
+## f slop gate
+
+`f slop` (the `slop` uck in this repo) scans prose and, with `--code`,
+source-comment blocks for LLM slop. Every hit carries a severity in 0..1; the
+default thresholds are warn-at 0.3 and fail-at 0.7. Two gates here run it:
+
+- **pre-commit hook** (`.githooks/pre-commit`). Enable it once per clone:
+
+  ```sh
+  git config core.hooksPath .githooks
+  ```
+
+  It runs `f slop --code` on the staged text files and refuses the commit on
+  error-level hits; warnings print and the commit passes. `SLOP_SKIP=1 git
+  commit ...` skips it once. A box without `f` on PATH prints a warning and
+  passes, so a missing tool never makes a commit impossible; `SLOP_CMD="node
+  /path/to/kensand-fcli-ucks/slop/test/helpers/cli.mjs"` runs the gate without
+  `f`. The hook scans the whole staged file, not just your diff: pre-existing
+  hits in a file you touch are reported too.
+- **CI** (`.github/workflows/check.yml`, job `slop`). It runs
+  `node tools/slop-gate.mjs --uck . --code`, which runs this repo's slop uck
+  through `slop/test/helpers/cli.mjs`. The gate judges ONLY the lines the change
+  adds: the tree already carries error-level hits on main (measured 2026-12-26,
+  `f slop --all --code`: 2865 errors in 150 files), so a PR is not blamed for
+  slop that sat on main before it. Warnings print and pass.
+
+Before pushing: run `f slop --code` on your changed text files; fix or justify
+errors. `f slop --fix --code` applies the deterministic rewrites (em-dashes,
+phrase substitutions, chatbot residue, emoji). The rest is flag-only.
+
