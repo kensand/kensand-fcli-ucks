@@ -12,8 +12,10 @@
 // SEVERITY. Every hit carries a measurement in [0, 1], not a boolean. A rule
 // either fixes a constant (every deterministic rewrite is 1.0 — "a hard one",
 // applied as it always was) or measures the hit: an essay bullet scales with
-// its word count past the limit, the antithesis tic with the count past its
-// file threshold, an emphasis pile with the number of bold spans, and the
+// its word count past the limit, a source comment block with its line count
+// (3 lines warning 0.63, 6+ lines error 1.0), the antithesis
+// tic with the count past its file threshold, an emphasis pile with the number
+// of bold spans, and the
 // lexicon rules with how strongly the word reads as slop (pomp 0.5, hype 0.35,
 // an adverb like "honestly" 0.25). Two thresholds classify a hit:
 //   severity >= failAt  -> error   (fails the run, exit 1 — as any hit did)
@@ -33,7 +35,8 @@
 //   f slop --fix ...      apply deterministic fixes in place
 // Options:
 //   --all             scan the whole repo (git ls-files), not just changed files
-//   --code            also scan source files (comments count as prose too)
+//   --code            also scan source files (comments count as prose too), and
+//                     flag comment blocks of 3+ lines (fmt:multiline-comment)
 //   --json            machine-readable output (hits carry `severity`)
 //   --max n           cap printed hits per file (default 25)
 //   --warn-at t       warn threshold, 0..1 (default 0.3)
@@ -250,6 +253,9 @@ const SEVERITY_BY_FAMILY = {
 const SEVERITY_BY_RULE = {
   "narration:first-person-epistemic": 0.25, // the flag half: honestly / frankly / to be straight
   "fmt:bold-lead": 0.2,
+  // A one- or two-line comment is a note, not a lecture: the band sits below
+  // warn-at, so --rules shows a ramp whose first rung (3 lines) is the warning.
+  "fmt:multiline-comment": 0.17,
 };
 
 function severityOf(rule) {
@@ -272,6 +278,14 @@ const emphasisSeverity = (bolds) => bolds <= 2 ? 0 : ramp(bolds - 2, 0.5, 4);
 const antithesisSeverity = (n) => n <= ANTITHESIS_THRESHOLD ? 0 : ramp(n - ANTITHESIS_THRESHOLD, 0.5, ANTITHESIS_THRESHOLD);
 // A bolded sentence: 9 words is a warning, 1.0 at three times the limit (27).
 const leadSentenceSeverity = (words) => words <= MAX_LEAD_WORDS ? 0 : ramp(words - MAX_LEAD_WORDS, 0.5, MAX_LEAD_WORDS * 2);
+// A comment block: 1-2 lines is a note (no hit at all), 3 lines a warning
+// (0.625), 6+ lines an error (1.0). The ramp runs from the 3-line trigger with
+// floor 0.5 over a span of 4: 3 -> 0.625, 4 -> 0.75, 5 -> 0.875, 6 -> 1.0.
+// MAX_COMMENT_LINES is the largest block that still produces no hit.
+// SEVERITY_BY_RULE's 0.17 is that quiet band, so --rules prints 0.17..1 (a
+// --rules floor, not a score any hit carries).
+const MAX_COMMENT_LINES = 2;
+const multilineCommentSeverity = (lines) => lines <= MAX_COMMENT_LINES ? 0 : ramp(lines - MAX_COMMENT_LINES, 0.5, 4);
 
 function classify(severity, th) {
   if (severity >= th.failAt) return "error";
@@ -299,14 +313,17 @@ const USAGE =
   "  severity: every hit carries 0..1; fixes are 1.0; flagged rules measure:\n" +
   "            essay-in-a-bullet 0.5..1 by word count, antithesis-tic 0.5..1 by\n" +
   "            count, emphasis-inflation 0.5..1 by bold spans, bold-lead-sentence\n" +
-  "            0.5..1 by words, lexicon words by family (pomp .5, hype .35, …)\n" +
+  "            0.5..1 by words, multiline-comment 0.5..1 by block lines (3 = 0.625,\n" +
+  "            6+ = 1.0), lexicon words by family (pomp .5, hype .35, …)\n" +
   "  verdict:  >= fail-at = error (exit 1) · >= warn-at = warning · below = info\n" +
   "  fixable: phrase subs (em-dashes→' - ', belt-and-braces→redundant, …),\n" +
   "           chatbot-residue and narration sentence cuts, decorative emoji (all 1.0)\n" +
   "  flag-only: hype vocab (seamless, 'final boss', …), verification and\n" +
   "             decision theatre, meta-lessons, agent-note syntax leaks,\n" +
   "             bold-lead bullets, emphasis inflation, essays in bullets,\n" +
-  "             the ', not X' tic (once per file, past a threshold)\n" +
+  "             the ', not X' tic (once per file, past a threshold),\n" +
+  "             multiline comments in --code source files (3 lines 0.63 warning,\n" +
+  "             6+ lines 1.00 error)\n" +
   "  --fix applies only action=fix hits with severity >= fail-at\n" +
   "  skipped:  leak rule is silent under a bot/agent memory tree\n" +
   "  exit: 0 clean/warnings-only · 1 error (or remaining after --fix) · 2 usage error\n";
@@ -601,6 +618,7 @@ function scanText(text, opts = {}) {
     fixed.push(f);
   }
   if (!inMemory) allHits.push(...blockFlagsForFile(text));
+  if (!inMemory && opts.code) allHits.push(...commentFlagsForFile(text, opts.file));
   allHits.sort((a, b) => a.line - b.line);
 
   // A label line ("Note:", "**Summary**") survives its own scan because it was
@@ -650,6 +668,83 @@ function scanText(text, opts = {}) {
     allHits.push({ line: 0, rule: "fmt:antithesis-tic", text: `${tics} × "X, not Y" in this file (threshold ${ANTITHESIS_THRESHOLD})`, action: "flag", severity: antithesisSeverity(tics), fileLevel: true });
   }
   return { hits: allHits, fixed: changed ? text2 : null };
+}
+
+// ---- source comments (--code) -------------------------------------------
+//
+// A comment block is a stack of comment-only lines: `//` runs for js/ts/go/rs/c,
+// `#` runs for py/sh/zsh/rb/yaml, or a `/* ... */` (/`<!-- ... -->`) block. A
+// comment-run is often a road map or a license header nobody reads twice, and
+// its length is the tell: it is measured in *lines*, not words, because a
+// comment block is written one line at a time. One or two lines is a note (no
+// hit), three a warning (0.625), six or more an error (1.0); see
+// multilineCommentSeverity. It runs only under `--code`, so prose files never
+// hear about it.
+//
+// Comment *content* is left to the normal scanText pass (the FLAGS and SUBS
+// rules already look at every line, comment or not); this rule adds exactly one
+// hit per run, at the run's first line.
+
+const COMMENT_STYLES = {
+  slash: { line: /^\s*\/\//, blockOpen: /\/\*/, blockClose: /\*\/\s*$/ },
+  hash: { line: /^\s*#/, blockOpen: null, blockClose: null },
+  html: { line: /^\s*<!--/, blockOpen: /<!--/, blockClose: /-->\s*$/ },
+};
+
+function commentStyleFor(file) {
+  const ext = path.extname(file || "").toLowerCase();
+  if (ext === ".py" || ext === ".sh" || ext === ".zsh" || ext === ".rb" || ext === ".yaml" || ext === ".yml") return COMMENT_STYLES.hash;
+  if (ext === ".js" || ext === ".ts" || ext === ".tsx" || ext === ".jsx" || ext === ".mjs" || ext === ".cjs" || ext === ".go" || ext === ".rs" || ext === ".c" || ext === ".h") return COMMENT_STYLES.slash;
+  return null;
+}
+
+// Line ranges (1-based) of maximal comment-only runs of 2+ lines: a `//` or `#`
+// run, or a `/* ... */` block whose closer is found. A single-line block (`/* x */`)
+// is not a run: it is one line, the smallest block with no hit.
+function commentRuns(text, style) {
+  const lines = text.split("\n");
+  const runs = [];
+  let run = null;
+  const flush = () => { if (run && run.lines.length >= 2) runs.push(run); run = null; };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (run && run.block) {
+      run.lines.push(i + 1);
+      if (style.blockClose.test(l)) { run.block = false; flush(); }
+      continue;
+    }
+    if (style.blockOpen && style.blockOpen.test(l) && !style.blockClose.test(l)) {
+      run = { lines: [i + 1], block: true };
+      continue;
+    }
+    if (style.line.test(l)) {
+      if (!run) run = { lines: [] };
+      run.lines.push(i + 1);
+      continue;
+    }
+    flush();
+  }
+  flush();
+  return runs;
+}
+
+// One fmt:multiline-comment hit per comment run longer than MAX_COMMENT_LINES.
+function commentFlagsForFile(text, file) {
+  const style = commentStyleFor(file);
+  if (!style) return [];
+  const hits = [];
+  for (const r of commentRuns(text, style)) {
+    const n = r.lines.length;
+    if (n <= MAX_COMMENT_LINES) continue;
+    hits.push({
+      line: r.lines[0],
+      rule: "fmt:multiline-comment",
+      text: `${n}-line comment block`,
+      action: "flag",
+      severity: multilineCommentSeverity(n),
+    });
+  }
+  return hits;
 }
 
 // ---- file discovery ------------------------------------------------------
@@ -717,13 +812,20 @@ function rulesTable() {
   for (const [r] of DELS) add(r, "fix");
   add("fmt:emoji", "fix");
   for (const [r] of FLAGS) add(r, "flag");
+  // fmt:multiline-comment is a hit kind of its own: not a FLAGS regex entry and
+  // not a BLOCK_RULES entry (see the source-comments section), but --rules must
+  // list it.
+  add("fmt:multiline-comment", "flag");
   for (const [r] of BLOCK_RULES) add(r, "flag");
   const r2 = (x) => Number(x.toFixed(2)); // the row and the hit line agree at 2dp
   return [...seen].map(([name, action]) => {
     if (action === "fix") return `${name}\tfix\t1`;
     const block = BLOCK_RULES.find(([n]) => n === name);
     const lo = block ? block[1]() : severityOf(name);
-    return `${name}\tflag\t${r2(lo)}${block && block[2] ? "..1" : ""}`;
+    // fmt:multiline-comment's severity is not static: it is a function of the
+    // block's line count, so its row is the ramp from its two-line floor.
+    const ramps = name === "fmt:multiline-comment" || (block && block[2]);
+    return `${name}\tflag\t${r2(lo)}${ramps ? "..1" : ""}`;
   }).join("\n") + "\n";
 }
 
@@ -762,7 +864,9 @@ export function register(_ctx) {
 
       const results = targets.map((t) => {
         const memoryTree = MEMORY_TREE.test(path.resolve(t.name));
-        const scanned = scanText(t.text, { memoryTree });
+        // The multiline-comment rule is about source files (the --code path):
+        // stdin and prose files are never scanned for it.
+        const scanned = scanText(t.text, { memoryTree, code: !!flags.code, file: t.name });
         const fixed = scanned.fixed;
         // --fix applies only a hit whose action is fix AND whose severity clears
         // the fail threshold. Every deterministic rewrite is 1.0, so it always
@@ -843,7 +947,7 @@ export function register(_ctx) {
 export const RULES = {
   SUBS, DELS, FLAGS, scanText, ANTITHESIS_RES, MEMORY_TREE, MAX_LEAD_WORDS, MAX_BULLET_WORDS, ANTITHESIS_THRESHOLD,
   // severity seam: the measurement functions and the threshold classifier
-  severityOf, essaySeverity, emphasisSeverity, antithesisSeverity, leadSentenceSeverity, classify, ramp,
+  severityOf, essaySeverity, emphasisSeverity, antithesisSeverity, leadSentenceSeverity, multilineCommentSeverity, MAX_COMMENT_LINES, classify, ramp,
   DEFAULT_WARN_AT, DEFAULT_FAIL_AT, SEVERITY_BY_FAMILY, SEVERITY_BY_RULE, parseThreshold, resolveThresholds, configThresholds,
 };
 export const blockLevelHits = blockFlagsForFile;
