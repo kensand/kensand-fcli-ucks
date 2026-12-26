@@ -313,3 +313,23 @@ jobs:
           echo "confirmed: $ran of $considered uck suite(s) really executed"
 
       # Deps are gitignored here, so this is the only place a clean install is proven.
+
+  # f slop gate (item 429): error-level slop on the lines a change ADDS. Only
+  # added lines count; main already has error-level hits (2865 in 150 files).
+  slop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The gate diffs against the merge-base, so the checkout needs the
+          # base history: a depth-1 checkout has no merge-base to resolve.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # Same node as the test suites job; no npm install is needed, the slop
+      # uck is zero-dep and runs from this same checkout.
+      - name: f slop gate on the added lines
+        run: node tools/slop-gate.mjs --uck . --code
