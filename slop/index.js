@@ -686,9 +686,9 @@ function scanText(text, opts = {}) {
 // hit per run, at the run's first line.
 
 const COMMENT_STYLES = {
-  slash: { line: /^\s*\/\//, blockOpen: /\/\*/, blockClose: /\*\/\s*$/ },
+  slash: { line: /^\s*\/\//, blockOpen: /^\s*\/\*/, blockClose: /\*\/\s*$/ },
   hash: { line: /^\s*#/, blockOpen: null, blockClose: null },
-  html: { line: /^\s*<!--/, blockOpen: /<!--/, blockClose: /-->\s*$/ },
+  html: { line: /^\s*<!--/, blockOpen: /^\s*<!--/, blockClose: /-->\s*$/ },
 };
 
 function commentStyleFor(file) {
@@ -701,6 +701,8 @@ function commentStyleFor(file) {
 // Line ranges (1-based) of maximal comment-only runs of 2+ lines: a `//` or `#`
 // run, or a `/* ... */` block whose closer is found. A single-line block (`/* x */`)
 // is not a run: it is one line, the smallest block with no hit.
+// A block opener must be at the line's start (leading whitespace allowed): a
+// `/*` inside a string literal (e.g. the glob "**/*.ts") is not a comment.
 function commentRuns(text, style) {
   const lines = text.split("\n");
   const runs = [];
