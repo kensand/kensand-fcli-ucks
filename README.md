@@ -74,7 +74,7 @@ default thresholds are warn-at 0.3 and fail-at 0.7. Two gates here run it:
   git config core.hooksPath .githooks
   ```
 
-  It runs `f slop --code` on the staged text files and refuses the commit on
+  It runs `f slop --staged --code` on the staged text files and refuses the commit on
   error-level hits; warnings print and the commit passes. `SLOP_SKIP=1 git
   commit ...` skips it once. A box without `f` on PATH prints a warning and
   passes, so a missing tool never makes a commit impossible; `SLOP_CMD="node
@@ -82,9 +82,9 @@ default thresholds are warn-at 0.3 and fail-at 0.7. Two gates here run it:
   `f`. The hook scans the whole staged file, not just your diff: pre-existing
   hits in a file you touch are reported too.
 - **CI** (`.github/workflows/check.yml`, job `slop`). It runs
-  `node tools/slop-gate.mjs --uck . --code`, which runs this repo's slop uck
-  through `slop/test/helpers/cli.mjs`. The gate judges ONLY the lines the change
-  adds: the tree already carries error-level hits on main (measured 2026-12-26,
+  `node tools/slop-gate.mjs --uck . --code`: a thin shim that calls this repo's
+  built-in `f slop --diff --code` through `slop/test/helpers/cli.mjs`. The gate
+  judges ONLY the lines the change adds: the tree already carries error-level hits on main (measured 2026-12-26,
   `f slop --all --code`: 2865 errors in 150 files), so a PR is not blamed for
   slop that sat on main before it. Warnings print and pass.
 

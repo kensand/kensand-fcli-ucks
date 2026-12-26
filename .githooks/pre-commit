@@ -1,63 +1,22 @@
 #!/usr/bin/env bash
-# f slop pre-commit gate.
-#
-# Refuses the commit when a staged text file carries error-level slop (f slop's
-# default: severity >= 0.7). Warnings (0.3..0.7) print and the commit passes.
-# The staged files are scanned whole, as staged (git's index list, not HEAD's).
-#
-# Enable it once per clone:
-#   git config core.hooksPath .githooks
-# Skip it once:
-#   SLOP_SKIP=1 git commit ...
-# Point at a kensand-fcli-ucks checkout instead of the installed `f`
-# (e.g. on a box without f):
-#   SLOP_CMD="node /path/to/kensand-fcli-ucks/slop/test/helpers/cli.mjs"
-#
-# No f on PATH and no SLOP_CMD: print a warning and pass, so a commit is never
-# impossible for want of the tool.
+# f slop pre-commit gate: the built-in `f slop --staged` scans the staged text
+# files whole and refuses the commit on error-level hits (severity >= fail-at).
+# Warnings print and pass. Enable once per clone: git config core.hooksPath .githooks
+# Skip once: SLOP_SKIP=1 git commit ...  (or from a checkout without f:
+# SLOP_CMD="node /path/to/kensand-fcli-ucks/slop/test/helpers/cli.mjs")
 set -u
-
-if [ -n "${SLOP_SKIP:-}" ] && [ "${SLOP_SKIP}" != "0" ]; then
-  exit 0
+[ -n "${SLOP_SKIP:-}" ] && [ "${SLOP_SKIP}" != "0" ] && exit 0
+root=$(git rev-parse --show-toplevel 2>/dev/null) && cd "$root" || exit 0
+if [ -n "${SLOP_CMD:-}" ]; then read -r -a runner <<< "$SLOP_CMD"
+elif command -v f >/dev/null 2>&1; then runner=(f slop)
+else echo "pre-commit(slop): f is not on PATH -- skipped the f slop gate (install f, or set SLOP_CMD)." >&2; exit 0
 fi
-
-root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
-cd "$root" || exit 0
-
-# Staged files slop can read: prose (always) and the source extensions it scans
-# for comments under --code. Deleted paths are not scanned; renamed files are.
-EXT_RE='\.(md|markdown|txt|rst|org|adoc|js|ts|tsx|jsx|mjs|cjs|py|go|rs|c|h|rb|sh|zsh|yaml|yml)$'
-files=()
-while IFS= read -r f; do
-  files+=("$f")
-done < <(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR | grep -Ei "$EXT_RE")
-
-if [ ${#files[@]} -eq 0 ]; then
-  exit 0
-fi
-
-if [ -n "${SLOP_CMD:-}" ]; then
-  # Word-split on purpose: SLOP_CMD names an executable and its fixed arguments.
-  read -r -a runner <<< "$SLOP_CMD"
-elif command -v f >/dev/null 2>&1; then
-  runner=(f slop)
-else
-  echo "pre-commit(slop): f is not on PATH -- skipped the f slop gate (install f, or set SLOP_CMD)." >&2
-  exit 0
-fi
-
-"${runner[@]}" --code -- "${files[@]}"
+"${runner[@]}" --staged --code
 status=$?
 if [ "$status" -eq 1 ]; then
-  {
-    echo
-    echo "pre-commit(slop): error-level f slop in the staged files above."
-    echo "Fix it (f slop --fix <file> rewrites the deterministic hits), or commit with SLOP_SKIP=1."
-  } >&2
+  echo "pre-commit(slop): error-level f slop in the staged files above." >&2
+  echo "Fix it (f slop --fix <file>) or commit with SLOP_SKIP=1." >&2
   exit 1
 fi
-if [ "$status" -ne 0 ]; then
-  # 2 = usage error, or f/CLI misconfigured: warn and do not block the commit.
-  echo "pre-commit(slop): f slop exited $status; gate not enforced for this commit." >&2
-fi
+[ "$status" -eq 0 ] || echo "pre-commit(slop): f slop exited $status; gate not enforced for this commit." >&2
 exit 0
