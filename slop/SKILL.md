@@ -22,7 +22,7 @@ f slop [paths...]        scan files/dirs; no paths = git-changed text files
 f slop -                 scan stdin
 f slop --fix [paths...]  apply deterministic fixes in place
 f slop --all             whole repo (git ls-files), not just changed files
-f slop --code            also scan source files (comments)
+f slop --code            also scan source files (comments, and comment blocks)
 f slop --json            machine-readable hits (each hit carries severity)
 f slop --rules           list rule names (action and severity range)
 f slop --warn-at t       warn threshold 0..1 (default 0.3)
@@ -68,11 +68,14 @@ fail (exit 1); without it a warning-only file exits 0.
 | `fmt:emphasis-inflation` | flag | 0.63..1 (by bold spans) | warning at 3, error at 4+ bold spans |
 | `fmt:essay-in-a-bullet` | flag | 0.5..1 (by words) | warning at 91 words, error at ~200 |
 | `fmt:antithesis-tic` | flag | 0.58..1 (by count past 6) | warning at 7, error at 9+ tics |
+| `fmt:multiline-comment` (`--code` source only) | flag | 0.625..1 (by block lines; 1–2 lines no hit) | warning at 3 lines, error at 6+ lines |
 
 The measured curves each rise from a floor at the trigger to 1.0 at the top of
 its span (`essaySeverity`, `emphasisSeverity`, `antithesisSeverity`,
-`leadSentenceSeverity` in `index.js`), so a hit just over the line is a warning
-and a gross one tips into an error.
+`leadSentenceSeverity`, `multilineCommentSeverity` in `index.js`), so a hit just
+over the line is a warning and a gross one tips into an error. The
+multiline-comment ramp starts at 3 lines (0.625), so its `--rules` floor (0.17)
+is the quiet band below the trigger, not a score any hit carries.
 
 Note the deliberate default shift from the old binary gate: a single mild flag
 (hype 0.35, a pomp word 0.5) is now a **warning**, not an error, and exits 0 by
@@ -191,6 +194,14 @@ carries a human quote.
   once per file past a threshold instead of once per hit. Every instance reads
   fine alone; the pile is the tell. Table rows are excluded, because a distance
   table says "a day, not an outing" twenty times and that is data.
+- **`fmt:multiline-comment`** — a comment block in a source file (`--code`
+  only): a `//` run (js/ts/tsx/jsx/mjs/cjs/go/rs/c/h), a `#` run
+  (py/sh/zsh/rb/yaml/yml), or a `/* ... */` block. One or two lines is a note and
+  does not hit; three lines flags as a warning (0.625), four at 0.75, and six or
+  more at 1.0 (error). Severity is measured in lines, not words, because a
+  comment block is written one line at a time. Comment *content* is still
+  scanned by the ordinary rules; this rule adds one hit at the block's first
+  line. Prose files and stdin never hit it.
 
 ## Agent memory trees are never policed
 
@@ -211,7 +222,9 @@ is scanned and rewritten as normal.
 ## Notes
 
 - Only `.md/.markdown/.txt/.rst/.org/.adoc` are auto-scanned; explicit file
-  args bypass the filter. Binaries and files >2 MB are skipped.
+  args bypass the filter. `--code` adds the source extensions
+  (js/ts/tsx/jsx/mjs/cjs/py/go/rs/c/h/rb/sh/zsh/yaml/yml) and is what turns on
+  `fmt:multiline-comment`. Binaries and files >2 MB are skipped.
 - `--fix` rewrites files with no backup — run it in a git tree (default
   target discovery already assumes one). It is idempotent: pass 2 changes
   nothing, which is what makes `f slop --fix` safe in a loop.
