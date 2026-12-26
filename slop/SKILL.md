@@ -29,10 +29,68 @@ f slop --warn-at t       warn threshold 0..1 (default 0.3)
 f slop --fail-at t       error threshold 0..1 (default 0.7)
 f slop --strict          warnings fail the run too (exit 1)
 f slop --quiet-info      hide hits below warn-at
+f slop --staged [--code] gate the staged text files whole, as staged
+f slop --diff [base]     gate only the lines a change ADDS (--code adds sources)
+f slop --base ref        the ref --diff judges against (same as --diff ref)
+f slop --uck dir         the kensand-fcli-ucks checkout whose scanner a gate runs
 ```
 
 Exit codes: 0 clean (or warnings only) · 1 an error hit (>= fail-at), or any
 remaining after `--fix` · 2 usage error — usable as a pre-commit/CI gate.
+
+## Gating a change: `--diff` and `--staged`
+
+The gate lives in the uck, not in a per-repo copy: one `f slop` call replaces the
+270-line `tools/slop-gate.mjs` + 63-line `.githooks/pre-commit` that six repos
+carried verbatim.
+
+- **`f slop --staged [--code]`**  -  the pre-commit gate. Scans the staged text
+  files (`git diff --cached --name-only --diff-filter=ACMR`, filtered by the same
+  extension lists: prose always, sources with `--code`) WHOLE, as staged, through
+  the ordinary scan path  -  so its output is the scan's (`  <line>  <rule>
+  <severity>  "<text>"` plus `N errors · M warnings · K info in F files`) and
+  its exit is the scan's: 1 when any hit is error-level (>= fail-at), 0
+  otherwise. No `SLOP_SKIP` handling: that is the hook's escape and the uck
+  never reads it. `--fix` is refused (an index listing is not a file to rewrite
+  in place).
+- **`f slop --diff [base] [--code]`**  -  the CI gate. Judges only the lines a
+  change ADDS, so a tree that already carries error-level hits on its default
+  branch still passes a clean PR. Base resolution, first hit wins:
+  `--diff <base>` / `--base <ref>` → `FORGEJO_EVENT_PATH` (pull_request.base.sha,
+  push `before`, `base_sha`) → `GITHUB_EVENT_PATH` (same shape) → the merge-base
+  of `origin/HEAD` | `origin/main` | `origin/master`. An all-zero sha (a
+  new-branch push) is skipped, never used.
+- **Scoping** (both modes, and the part the copies got wrong): a hit counts only
+  when its line is one the diff added. `fmt:multiline-comment` is reported at
+  the block's FIRST line with its length in the text, so ANY line of the block
+  being added counts. A `fileLevel` hit (`fmt:antithesis-tic`, the one-per-file
+  tic) counts only for a **NEW** file  -  an existing file can already carry it on
+  main.
+- **Output / exit** (same contract as the copies): per-hit
+  `<file>` / `  <line>  <rule>  [error 1.00]  "<text>"` plus
+  `slop-gate: N errors · M warnings on added lines (F files, T text files in
+  diff <merge-base>..<head>, fail-at 0.7)`. `--json` prints
+  `{base, head, files, hits}` (or `[]` when nothing changed). Exit 1 on an
+  error-level hit, 0 clean, 2 on a broken base or usage  -  2 never reads as a
+  pass.
+- **`--uck <checkout>`**  -  the kensand-fcli-ucks checkout whose scanner `--diff`
+  runs (default: this uck). A CI runner has node and no `f`, so the six repos
+  clone the uck and call the built-in from that clone:
+  `node <clone>/slop/test/helpers/cli.mjs --diff --code` (or name the clone with
+  `--uck <clone>`). The gate runs the scanner in a child process through
+  `slop/test/helpers/cli.mjs` with stdout to a file, because the scanner ends on
+  `process.exit()` and a piped stdout truncates at 64 KiB.
+
+Typical hook (five lines, the whole `.githooks/pre-commit`):
+
+```sh
+[ -n "${SLOP_SKIP:-}" ] && [ "$SLOP_SKIP" != 0 ] && exit 0
+cd "$(git rev-parse --show-toplevel)" || exit 0
+f slop --staged --code || { echo "fix the slop above, or commit with SLOP_SKIP=1" >&2; exit 1; }
+```
+
+No `f` on PATH: the hook warns and passes (never make a commit impossible); set
+`SLOP_CMD` to a checkout's `slop/test/helpers/cli.mjs` to run the uck without f.
 
 ## Severity, and the two thresholds
 

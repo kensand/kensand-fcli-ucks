@@ -47,12 +47,17 @@
 //   -h, --help        usage
 // Exit: 0 clean / warnings only · 1 error found (or remaining after --fix) · 2 usage
 
-import { readFileSync, writeFileSync, statSync, readdirSync } from "node:fs";
+// Gate modes (the hook and CI): --staged scans the staged files whole; --diff [base]
+// judges only the lines a change ADDS (base: arg/--base, event payload, origin/HEAD).
+
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, statSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const uckRoot = path.dirname(here); // the kensand-fcli-ucks checkout holding slop/
 
 const TEXT_SRC = "(?:md|markdown|txt|rst|org|adoc)";
 const CODE_SRC = "(?:js|ts|tsx|jsx|mjs|cjs|py|go|rs|c|h|rb|sh|zsh|yaml|yml)";
@@ -305,7 +310,12 @@ const USAGE =
   "  f slop [paths...]   scan files/dirs (no paths: git-changed text files)\n" +
   "  f slop -            scan stdin\n" +
   "  f slop --fix [paths]  apply deterministic rewrites in place\n" +
-  "  options: --all  --code  --json  --max n  --rules  -h\n" +
+  "  f slop --staged [--code]  gate the staged text files whole, as staged\n" +
+  "  f slop --diff [base] [--code]  gate only the lines a change ADDS\n" +
+  "                              (base: arg or --base, else the CI event payload\n" +
+  "                              (FORGEJO_EVENT_PATH / GITHUB_EVENT_PATH), else\n" +
+  "                              origin/HEAD|origin/main|origin/master merge-base)\n" +
+  "  options: --all  --code  --json  --max n  --rules  -h  --base ref  --uck dir\n" +
   "           --warn-at t  (default 0.3)  --fail-at t  (default 0.7)  [0..1]\n" +
   "           --strict  (warnings fail too)  --quiet-info (hide hits below warn-at)\n" +
   "  thresholds: --warn-at/--fail-at > SLOP_WARN_AT/SLOP_FAIL_AT >\n" +
@@ -316,6 +326,13 @@ const USAGE =
   "            0.5..1 by words, multiline-comment 0.5..1 by block lines (3 = 0.625,\n" +
   "            6+ = 1.0), lexicon words by family (pomp .5, hype .35, …)\n" +
   "  verdict:  >= fail-at = error (exit 1) · >= warn-at = warning · below = info\n" +
+  "  gate:  --diff exits 1 when an ADDED line carries an error hit; --staged exits\n" +
+  "         1 when a staged file carries one; both are 2 on a broken base or usage.\n" +
+  "         fmt:multiline-comment counts when any line of the block is added; a\n" +
+  "         fileLevel hit (fmt:antithesis-tic) only for a NEW file. --uck <checkout>\n" +
+  "         names the checkout whose scanner --diff runs (default: this uck).\n" +
+  "  hook:  SLOP_SKIP=1 skips the hook; SLOP_CMD overrides the runner (the hook\n" +
+  "         stays a 5-line `f slop --staged` call; this uck does not read them)\n" +
   "  fixable: phrase subs (em-dashes→' - ', belt-and-braces→redundant, …),\n" +
   "           chatbot-residue and narration sentence cuts, decorative emoji (all 1.0)\n" +
   "  flag-only: hype vocab (seamless, 'final boss', …), verification and\n" +
@@ -373,18 +390,43 @@ function resolveThresholds(flags) {
 
 function parseArgv(argv) {
   const flags = {}, pos = [];
-  const bools = new Set(["fix", "all", "code", "json", "rules", "help", "h", "strict", "quiet-info"]);
+  // --staged (alias --cached) and --diff are the gate modes: the pre-commit hook
+  // and CI call them instead of piping a `git diff` list into the scanner.
+  const bools = new Set(["fix", "all", "code", "json", "rules", "help", "h", "strict", "quiet-info", "staged", "cached"]);
+  // Value flags: the ones the gate and the thresholds take. Kept in one list so a
+  // misspelt `--base`/`--uck` is a usage error, not a filename silently scanned.
+  const valued = new Set(["max", "warn-at", "fail-at", "base", "uck"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") { pos.push(...argv.slice(i + 1)); break; }
     if (a === "-h") { flags.help = true; continue; }
     if (a.startsWith("--")) {
       const k = a.slice(2);
+      // --diff takes an OPTIONAL base: a bare `--diff` is the CI form (the base
+      // comes from the event payload or origin/HEAD), `--diff <base>` / `--diff=<base>`
+      // names it. A following token that is itself a flag is not a base.
+      if (k === "diff") {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("-")) { flags.diff = argv[++i]; } else flags.diff = true;
+        continue;
+      }
+      const eq = k.indexOf("=");
+      if (eq > 0) {
+        const name = k.slice(0, eq);
+        if (!valued.has(name)) fail(`unknown argument: --${name}`);
+        flags[name] = k.slice(eq + 1);
+        continue;
+      }
       if (bools.has(k)) { flags[k] = true; continue; }
-      if (i + 1 >= argv.length) fail(`--${k} needs a value`);
-      flags[k] = argv[++i];
+      if (valued.has(k)) {
+        if (i + 1 >= argv.length) fail(`--${k} needs a value`);
+        flags[k] = argv[++i];
+        continue;
+      }
+      fail(`unknown argument: ${a}`);
     } else pos.push(a);
   }
+  if (flags.cached) flags.staged = true;
   return { flags, pos };
 }
 
@@ -768,9 +810,22 @@ function git(args) {
       .split("\n").map((s) => s.trim()).filter(Boolean);
   } catch { return null; }
 }
+// The gate's flavour of git: quotepath off (a non-ASCII path is reported as-
+// is, not C-quoted), no trimming (a diff's structure lives in its leading
+// space), a 64 MiB buffer, and a THROW on failure so a caller can decide.
+function gitRaw(args) {
+  return execFileSync("git", ["-c", "core.quotepath=off", ...args], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+  });
+}
+const gitTrim = (args) => gitRaw(args).trim();
+
+function extReFor(flags) {
+  return flags.code ? new RegExp(`\\.(?:${TEXT_SRC}|${CODE_SRC})$`, "i") : new RegExp(`\\.(?:${TEXT_SRC})$`, "i");
+}
 
 function discover(pos, flags) {
-  const extRe = flags.code ? new RegExp(`\\.(?:${TEXT_SRC}|${CODE_SRC})$`, "i") : new RegExp(`\\.(?:${TEXT_SRC})$`, "i");
+  const extRe = extReFor(flags);
   if (pos.length) {
     const out = [];
     for (const p of pos) {
@@ -785,10 +840,228 @@ function discover(pos, flags) {
     const out = []; walk(".", extRe, out); return out;
   }
   let files;
-  if (flags.all) files = git(["ls-files"]);
+  // --staged is the hook's operand: the index list, not HEAD and not the
+  // worktree. `git add` decides what is in scope; an unstaged edit is not judged.
+  if (flags.staged) files = git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]) ?? [];
+  else if (flags.all) files = git(["ls-files"]);
   else files = [...(git(["diff", "--name-only", "HEAD"]) ?? []), ...(git(["ls-files", "--others", "--exclude-standard"]) ?? [])];
   if (files === null) fail("git failed");
+  // --staged takes the staged paths as-is: the index names a path whose worktree
+  // copy can differ, and the hook always scanned what was staged. A plain walk
+  // still drops a listed path that is gone from disk.
+  if (flags.staged) return files.filter((f) => extRe.test(f));
   return files.filter((f) => { try { return extRe.test(f) && statSync(f).isFile(); } catch { return false; } });
+}
+
+// ---- gate: --diff / --staged ----------------------------------------------
+// The gate six repos carried as a verbatim 270-line tools/slop-gate.mjs plus a
+// 63-line .githooks/pre-commit; it belongs to the scanner, not a copy per repo.
+
+// --diff keeps only hits on the lines a change ADDS (so a tree that already
+// carries error-level hits on main still passes a clean PR). --staged scans the
+// whole staged file the way the hook always did. Exit: 0 clean, 1 error hit, 2 usage.
+
+// The ref judged against: --base wins, then the CI payload in FORGEJO_EVENT_PATH
+// or GITHUB_EVENT_PATH (pull_request nests base.sha, a push carries before),
+// then origin/HEAD|origin/main|origin/master. An all-zero sha is skipped.
+function resolveBase(baseFlag) {
+  if (baseFlag) return baseFlag;
+  for (const envName of ["FORGEJO_EVENT_PATH", "GITHUB_EVENT_PATH"]) {
+    const evPath = process.env[envName];
+    if (!evPath || !existsSync(evPath)) continue;
+    let ev;
+    try { ev = JSON.parse(readFileSync(evPath, "utf8")); } catch { continue; }
+    const pr = ev && typeof ev.pull_request === "object" && ev.pull_request ? ev.pull_request : {};
+    const b = pr.base && typeof pr.base === "object" ? pr.base.sha : null;
+    for (const cand of [b, ev && ev.before, ev && ev.base_sha]) {
+      if (typeof cand === "string" && cand.trim() && !/^0+$/.test(cand.trim())) return cand.trim();
+    }
+  }
+  for (const ref of ["origin/HEAD", "origin/main", "origin/master"]) {
+    const sha = git(["rev-parse", "--verify", ref + "^{commit}"]);
+    if (sha && sha[0]) return sha[0];
+  }
+  fail("no base ref to diff against (pass --base <ref> or --diff <ref>)");
+}
+
+// The merge-base between the base ref and HEAD. A shallow checkout may lack the
+// base object: fetch it once and retry, loudly - a gate on the wrong base is
+// worse than a red.
+function mergeBaseOf(base) {
+  const mb = git(["merge-base", base, "HEAD"]);
+  if (mb && mb[0]) return mb[0];
+  let fetched;
+  try {
+    fetched = gitRaw(["fetch", "--quiet", "--no-tags", "origin", base]).trim().split("\n").filter(Boolean);
+  } catch (e) {
+    fail(`cannot resolve a merge-base between ${base} and HEAD: ${String(e.message).split("\n")[0]}`);
+  }
+  const mb2 = git(["merge-base", (fetched && fetched[0]) || "FETCH_HEAD", "HEAD"]);
+  if (mb2 && mb2[0]) return mb2[0];
+  fail(`cannot resolve a merge-base between ${base} and HEAD`);
+}
+
+// Files the diff adds, copies or modifies (deletions are not scanned), filtered
+// by the same extension lists the scanner uses. The merge-base..HEAD range judges
+// a change by its own commits, not by what landed on main meanwhile.
+function changedFiles(mergeBase, code) {
+  const extRe = extReFor({ code });
+  return (git(["diff", "--name-only", "--diff-filter=ACMR", mergeBase, "HEAD"]) ?? [])
+    .filter(Boolean)
+    .filter((f) => extRe.test(f));
+}
+
+// Added line numbers per file, out of the same diff: `+++ b/<path>` starts a file
+// section, `@@ -a,b +c,d @@` is a hunk in the new file (d defaults to 1).
+function addedLines(mergeBase, files) {
+  const added = new Map();
+  let cur = null;
+  const diff = gitTrim(["diff", "--unified=0", "--no-color", "--diff-filter=ACMR", mergeBase, "HEAD", "--", ...files]);
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) {
+      const p = line.slice(4).replace(/^b\//, "").replace(/\t$/, "");
+      cur = p === "/dev/null" ? null : p;
+      if (cur && !added.has(cur)) added.set(cur, new Set());
+      continue;
+    }
+    if (!cur) continue;
+    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (!m) continue;
+    const start = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    const set = added.get(cur);
+    for (let n = start; n < start + count; n++) set.add(n);
+  }
+  return added;
+}
+
+// A file-level hit counts only for a file that is NEW: an existing file can
+// already carry the rule's threshold on main before the change touches it.
+function isNewFile(mergeBase, file) {
+  // git() answers null on a missing object and [] on a present one: an empty
+  // array is truthy, so the null test is the "is it absent from the merge-base"
+  // question, not a truthiness accident.
+  return git(["cat-file", "-e", `${mergeBase}:${file}`]) === null;
+}
+
+// A hit is in scope when its line is one the diff added.
+// fmt:multiline-comment counts when ANY line of its block was added; fileLevel only for a new file.
+function hitInScope(h, lines, fresh) {
+  if (h.fileLevel) return fresh;
+  if (h.rule === "fmt:multiline-comment") {
+    const m = /^(\d+)-line comment block$/.exec(h.text || "");
+    const n = m ? Number(m[1]) : 1;
+    for (let k = h.line; k < h.line + n; k++) if (lines.has(k)) return true;
+    return false;
+  }
+  return lines.has(h.line);
+}
+
+function inScopeHits(results, added, mergeBase) {
+  const out = [];
+  for (const r of results) {
+    const lines = added.get(r.name);
+    if (!lines) continue;
+    const fresh = isNewFile(mergeBase, r.name);
+    for (const h of r.hits || []) {
+      if (hitInScope(h, lines, fresh)) out.push({ file: r.name, ...h });
+    }
+  }
+  return out;
+}
+
+// Scan paths through a scanner child process. stdout goes to a FILE: the scanner
+// ends on process.exit(), and a piped stdout truncates JSON at 64 KiB (measured).
+
+// `uckDir` is the checkout whose slop uck runs: this uck, or the one --uck names.
+function scanPaths(files, code, uckDir = uckRoot) {
+  const driver = path.resolve(uckDir, "slop", "test", "helpers", "cli.mjs");
+  if (!existsSync(driver)) {
+    fail(`no slop uck at ${driver}: pass --uck pointing at a kensand-fcli-ucks checkout`);
+  }
+  const dir = mkdtempSync(path.join(tmpdir(), "slop-gate-"));
+  const outFile = path.join(dir, "slop.json");
+  try {
+    const fd = openSync(outFile, "w");
+    try {
+      execFileSync(process.execPath, [driver, "--json", ...(code ? ["--code"] : []), "--", ...files], {
+        encoding: "utf8", stdio: ["ignore", fd, "pipe"], maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch (e) {
+      // status 1 is the scanner's hits-found verdict; anything else, or a driver
+      // that wrote nothing, is a broken gate and must not read as a pass.
+      if (e.status !== 1) fail(`slop driver failed (exit ${e.status}): ${String(e.stderr || e.message).split("\n")[0]}`);
+    } finally {
+      closeSync(fd);
+    }
+    const raw = readFileSync(outFile, "utf8");
+    try {
+      return JSON.parse(raw);
+    } catch {
+      fail(`slop driver did not print JSON: ${raw.slice(0, 200)}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const sevOf = (h) => (typeof h.severity === "number" ? h.severity : 1);
+
+// --uck <dir>: the kensand-fcli-ucks checkout whose scanner the gate runs. The
+// default is this uck (the one f loaded); CI names a cloned checkout because its
+// runner has node and no f. A relative path is the caller's, not the repo root's.
+function uckDirOf(flags) {
+  if (flags.uck !== undefined && String(flags.uck).trim() === "") fail("--uck needs a kensand-fcli-ucks checkout path");
+  return flags.uck ? path.resolve(flags.uck) : uckRoot;
+}
+
+// Print the gate's hits in the slop-gate layout and set the exit code: 1 when an
+// error-level hit (>= failAt) is in scope, 0 otherwise. exitCode (not exit()) so
+// a piped stdout is flushed.
+function reportGate(hits, changed, mergeBase, head, failAt, warnAt, asJson) {
+  const errors = hits.filter((h) => sevOf(h) >= failAt);
+  const warnings = hits.filter((h) => sevOf(h) >= warnAt && sevOf(h) < failAt);
+  if (asJson) {
+    // `base` is the MERGE-BASE sha, as the copies reported it: the resolved
+    // operand a reader can compare against, not the ref name the caller typed.
+    process.stdout.write(JSON.stringify({ base: mergeBase, head, files: changed.length, hits }, null, 1) + "\n");
+    process.exitCode = errors.length ? 1 : 0;
+    return;
+  }
+  for (const h of hits) {
+    const sev = sevOf(h);
+    const lvl = sev >= failAt ? "error" : sev >= warnAt ? "warning" : "info";
+    const where = h.fileLevel ? "-" : String(h.line);
+    process.stdout.write(`${h.file}\n  ${where.padStart(4)}  ${h.rule}  [${lvl} ${sev.toFixed(2)}]  "${h.text}"\n`);
+  }
+  const nfiles = new Set(hits.map((h) => h.file)).size;
+  process.stdout.write(
+    `slop-gate: ${plural(errors.length, "error")} · ${plural(warnings.length, "warning")}` +
+      ` on added lines (${plural(nfiles, "file")}, ${plural(changed.length, "text file")}` +
+      ` in diff ${mergeBase.slice(0, 12)}..${head}, fail-at ${failAt})\n`
+  );
+  process.exitCode = errors.length ? 1 : 0;
+}
+
+// `f slop --diff [base]`: the added-lines gate. Runs from the repo root; the base
+// is the flag/arg when given, else the CI event payload, else origin/HEAD.
+function runDiff(baseFlag, flags, th) {
+  const top = git(["rev-parse", "--show-toplevel"]);
+  if (!top || !top[0]) fail("not a git repository (--diff needs one)");
+  process.chdir(top[0]);
+  const base = resolveBase(baseFlag);
+  const mergeBase = mergeBaseOf(base);
+  const head = gitTrim(["rev-parse", "--short", "HEAD"]);
+  const changed = changedFiles(mergeBase, flags.code);
+  if (!changed.length) {
+    if (flags.json) process.stdout.write("[]\n");
+    else process.stdout.write(`slop-gate: no text files changed between ${mergeBase.slice(0, 12)} and ${head}\n`);
+    return;
+  }
+  const added = addedLines(mergeBase, changed);
+  const hits = inScopeHits(scanPaths(changed, flags.code, uckDirOf(flags)), added, mergeBase);
+  reportGate(hits, changed, mergeBase, head, th.failAt, th.warnAt, flags.json);
 }
 
 // ---- rules table ---------------------------------------------------------
@@ -845,6 +1118,29 @@ export function register(_ctx) {
       const max = Number(flags.max ?? 25);
       if (!Number.isInteger(max) || max < 1) fail("--max must be a positive integer");
       const th = resolveThresholds(flags);
+
+      // The two gate modes. A positional next to --diff is its base; next to
+      // --staged it is a usage error, never a file path.
+      if (flags.diff !== undefined) {
+        if (flags.staged || flags.fix) fail("--diff cannot be combined with --staged or --fix");
+        if (pos.length) fail(`unexpected operand: ${pos[0]} (the base goes after --diff or --base)`);
+        const baseArg = flags.diff === true ? flags.base : flags.diff;
+        if (flags.diff !== true && flags.base && flags.base !== flags.diff) {
+          fail("--diff and --base name two different bases");
+        }
+        runDiff(baseArg, { ...flags, diff: true }, th);
+        return;
+      }
+      if (flags.staged) {
+        // The hook's gate: discover() below takes the STAGED files and scans them
+        // WHOLE through the ordinary scan path (output/exit are the plain scan's).
+        if (flags.fix) fail("--staged cannot be combined with --fix (the hook scans what is staged, never rewrites it)");
+        if (flags.all) fail("--staged cannot be combined with --all");
+        if (flags.base) fail("--base is a --diff option; --staged scans the index whole");
+        if (pos.length) fail(`unexpected operand: ${pos[0]} (--staged takes no paths)`);
+        if (git(["rev-parse", "--show-toplevel"]) === null) fail("not a git repository (--staged needs one)");
+      }
+      if (flags.base !== undefined) fail("--base is a --diff option; use --diff <base> or f slop <paths>");
 
       const stdin = pos.length === 1 && pos[0] === "-";
       if (stdin && flags.fix) fail("--fix cannot rewrite stdin");
