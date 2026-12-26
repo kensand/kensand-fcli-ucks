@@ -112,6 +112,25 @@ test("a /* ... */ block flags (C) and a # run flags (Python)", () => {
   }
 });
 
+test("a /* inside a string literal (a glob such as **/*.ts) does not open a comment block", () => {
+  // Regression: blockOpen used to match /\*\// anywhere on a line, so a glob
+  // string opened a "comment block" that ran until a line ending in */ or EOF.
+  const src = [
+    "const ts = ['**/*.ts', '**/*.tsx'];",
+    "const other = '**/*.mjs';",
+    "const a = 1;",
+    "const b = 2;",
+    "const c = 3;",
+    "export default [ts, other, a, b, c];",
+    "",
+  ].join("\n");
+  const hits = scanText(src, { code: true, file: "eslint.config.mjs" }).hits.filter((h) => h.rule === "fmt:multiline-comment");
+  assert.deepEqual(hits, [], "a glob in a string is not a comment block");
+  // A real /* ... */ block still flags (block.c is the positive control).
+  const real = scanText(fixture("block.c"), { code: true, file: "block.c" }).hits.find((h) => h.rule === "fmt:multiline-comment");
+  assert.ok(real, "a real /* ... */ block must still flag");
+});
+
 test("the rule is --code only: no code option, and prose files, never hit", () => {
   const src = fixture("three-line.js");
   assert.deepEqual(scanText(src).hits.filter((h) => h.rule === "fmt:multiline-comment"), [], "no code option -> no comment rule");
