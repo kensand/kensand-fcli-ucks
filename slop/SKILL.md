@@ -61,9 +61,9 @@ carried verbatim.
   of `origin/HEAD` | `origin/main` | `origin/master`. An all-zero sha (a
   new-branch push) is skipped, never used.
 - **Scoping** (both modes, and the part the copies got wrong): a hit counts only
-  when its line is one the diff added. `fmt:multiline-comment` is reported at
-  the block's FIRST line with its length in the text, so ANY line of the block
-  being added counts. A `fileLevel` hit (`fmt:antithesis-tic`, the one-per-file
+  when its line is one the diff added. `fmt:multiline-comment` and
+  `fmt:sequential-inline-comments` are reported at the run's FIRST line with
+  its length in the text, so ANY line of the block or run being added counts. A `fileLevel` hit (`fmt:antithesis-tic`, the one-per-file
   tic) counts only for a **NEW** file  -  an existing file can already carry it on
   main.
 - **Output / exit** (same contract as the copies): per-hit
@@ -127,10 +127,11 @@ fail (exit 1); without it a warning-only file exits 0.
 | `fmt:essay-in-a-bullet` | flag | 0.5..1 (by words) | warning at 91 words, error at ~200 |
 | `fmt:antithesis-tic` | flag | 0.58..1 (by count past 6) | warning at 7, error at 9+ tics |
 | `fmt:multiline-comment` (`--code` source only) | flag | 0.625..1 (by block lines; 1–2 lines no hit) | warning at 3 lines, error at 6+ lines |
+| `fmt:sequential-inline-comments` (`--code` source only) | flag | 0.625..1 (by run lines; 1–2 lines no hit) | warning at 3 lines, error at 6+ lines |
 
 The measured curves each rise from a floor at the trigger to 1.0 at the top of
 its span (`essaySeverity`, `emphasisSeverity`, `antithesisSeverity`,
-`leadSentenceSeverity`, `multilineCommentSeverity` in `index.js`), so a hit just
+`leadSentenceSeverity`, `multilineCommentSeverity`, `inlineCommentSeverity` in `index.js`), so a hit just
 over the line is a warning and a gross one tips into an error. The
 multiline-comment ramp starts at 3 lines (0.625), so its `--rules` floor (0.17)
 is the quiet band below the trigger, not a score any hit carries.
@@ -260,6 +261,12 @@ carries a human quote.
   comment block is written one line at a time. Comment *content* is still
   scanned by the ordinary rules; this rule adds one hit at the block's first
   line. Prose files and stdin never hit it.
+- **`fmt:sequential-inline-comments`** - prose moved onto the ends of code
+  lines, one trailing comment per line, to dodge the block rule. A line with
+  code AND a trailing comment (`code // ...`, `code # ...`) is an inline
+  comment; 3+ consecutive ones flag (3 = 0.625, 4 = 0.75, 6+ = 1.0), one hit
+  per run at its first line, never rewritten. A blank, plain code, or
+  comment-only line breaks the run; 1-2 in a row is silent. `--code` only.
 
 ## Agent memory trees are never policed
 
@@ -282,7 +289,7 @@ is scanned and rewritten as normal.
 - Only `.md/.markdown/.txt/.rst/.org/.adoc` are auto-scanned; explicit file
   args bypass the filter. `--code` adds the source extensions
   (js/ts/tsx/jsx/mjs/cjs/py/go/rs/c/h/rb/sh/zsh/yaml/yml) and is what turns on
-  `fmt:multiline-comment`. Binaries and files >2 MB are skipped.
+  `fmt:multiline-comment` and `fmt:sequential-inline-comments`. Binaries and files >2 MB are skipped.
 - `--fix` rewrites files with no backup — run it in a git tree (default
   target discovery already assumes one). It is idempotent: pass 2 changes
   nothing, which is what makes `f slop --fix` safe in a loop.

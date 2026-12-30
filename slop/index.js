@@ -261,6 +261,7 @@ const SEVERITY_BY_RULE = {
   // A one- or two-line comment is a note, not a lecture: the band sits below
   // warn-at, so --rules shows a ramp whose first rung (3 lines) is the warning.
   "fmt:multiline-comment": 0.17,
+  "fmt:sequential-inline-comments": 0.17, // quiet band: --rules floor, ramp is inlineCommentSeverity
 };
 
 function severityOf(rule) {
@@ -291,6 +292,10 @@ const leadSentenceSeverity = (words) => words <= MAX_LEAD_WORDS ? 0 : ramp(words
 // --rules floor, not a score any hit carries).
 const MAX_COMMENT_LINES = 2;
 const multilineCommentSeverity = (lines) => lines <= MAX_COMMENT_LINES ? 0 : ramp(lines - MAX_COMMENT_LINES, 0.5, 4);
+// Inline-comment runs use the same curve: 3 lines 0.625 warning, 6+ lines 1.0 error, 1-2 silent.
+// MAX_INLINE_RUN is the largest run that still produces no hit; 0.17 is the --rules floor.
+const MAX_INLINE_RUN = 2;
+const inlineCommentSeverity = (lines) => lines <= MAX_INLINE_RUN ? 0 : ramp(lines - MAX_INLINE_RUN, 0.5, 4);
 
 function classify(severity, th) {
   if (severity >= th.failAt) return "error";
@@ -323,13 +328,15 @@ const USAGE =
   "  severity: every hit carries 0..1; fixes are 1.0; flagged rules measure:\n" +
   "            essay-in-a-bullet 0.5..1 by word count, antithesis-tic 0.5..1 by\n" +
   "            count, emphasis-inflation 0.5..1 by bold spans, bold-lead-sentence\n" +
-  "            0.5..1 by words, multiline-comment 0.5..1 by block lines (3 = 0.625,\n" +
-  "            6+ = 1.0), lexicon words by family (pomp .5, hype .35, …)\n" +
+  "            0.5..1 by words, multiline-comment and sequential-inline-comments\n" +
+  "            0.5..1 by run lines (3 = 0.625, 6+ = 1.0), lexicon words by family\n" +
+  "            (pomp .5, hype .35, …)\n" +
   "  verdict:  >= fail-at = error (exit 1) · >= warn-at = warning · below = info\n" +
   "  gate:  --diff exits 1 when an ADDED line carries an error hit; --staged exits\n" +
   "         1 when a staged file carries one; both are 2 on a broken base or usage.\n" +
-  "         fmt:multiline-comment counts when any line of the block is added; a\n" +
-  "         fileLevel hit (fmt:antithesis-tic) only for a NEW file. --uck <checkout>\n" +
+  "         fmt:multiline-comment and fmt:sequential-inline-comments count when\n" +
+  "         any line of the block or run is added; a fileLevel hit\n" +
+  "         (fmt:antithesis-tic) only for a NEW file. --uck <checkout>\n" +
   "         names the checkout whose scanner --diff runs (default: this uck).\n" +
   "  hook:  SLOP_SKIP=1 skips the hook; SLOP_CMD overrides the runner (the hook\n" +
   "         stays a 5-line `f slop --staged` call; this uck does not read them)\n" +
@@ -340,7 +347,8 @@ const USAGE =
   "             bold-lead bullets, emphasis inflation, essays in bullets,\n" +
   "             the ', not X' tic (once per file, past a threshold),\n" +
   "             multiline comments in --code source files (3 lines 0.63 warning,\n" +
-  "             6+ lines 1.00 error)\n" +
+  "             6+ lines 1.00 error), sequential inline comments in --code\n" +
+  "             source files (3 consecutive lines 0.63 warning, 6+ 1.00 error)\n" +
   "  --fix applies only action=fix hits with severity >= fail-at\n" +
   "  skipped:  leak rule is silent under a bot/agent memory tree\n" +
   "  exit: 0 clean/warnings-only · 1 error (or remaining after --fix) · 2 usage error\n";
@@ -660,7 +668,10 @@ function scanText(text, opts = {}) {
     fixed.push(f);
   }
   if (!inMemory) allHits.push(...blockFlagsForFile(text));
-  if (!inMemory && opts.code) allHits.push(...commentFlagsForFile(text, opts.file));
+  if (!inMemory && opts.code) {
+    allHits.push(...commentFlagsForFile(text, opts.file));
+    allHits.push(...inlineCommentFlagsForFile(text, opts.file));
+  }
   allHits.sort((a, b) => a.line - b.line);
 
   // A label line ("Note:", "**Summary**") survives its own scan because it was
@@ -740,11 +751,50 @@ function commentStyleFor(file) {
   return null;
 }
 
-// Line ranges (1-based) of maximal comment-only runs of 2+ lines: a `//` or `#`
-// run, or a `/* ... */` block whose closer is found. A single-line block (`/* x */`)
-// is not a run: it is one line, the smallest block with no hit.
-// A block opener must be at the line's start (leading whitespace allowed): a
-// `/*` inside a string literal (e.g. the glob "**/*.ts") is not a comment.
+// Trailing comment markers: `//` and `#` after code, whitespace required, so a URL is not one.
+const INLINE_MARKER = { slash: /\S\s+\/\/\s*\S/, hash: /\S\s+#\s*\S/ };
+const inlineMarkerFor = (style) => style === COMMENT_STYLES.slash ? INLINE_MARKER.slash : style === COMMENT_STYLES.hash ? INLINE_MARKER.hash : null;
+
+// Maximal runs (1-based line numbers) of consecutive lines that each carry
+// code AND a trailing comment; a blank or plain code line breaks the run.
+function inlineCommentRuns(text, style) {
+  const marker = inlineMarkerFor(style);
+  if (!marker) return [];
+  const lines = text.split("\n");
+  const runs = [];
+  let run = null;
+  const flush = () => { if (run && run.lines.length >= 2) runs.push(run); run = null; };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const isCommentOnly = style.line.test(l) || (style.blockOpen !== null && style.blockOpen.test(l));
+    if (!isCommentOnly && marker.test(l)) { if (!run) run = { lines: [] }; run.lines.push(i + 1); continue; }
+    flush();
+  }
+  flush();
+  return runs;
+}
+
+// One fmt:sequential-inline-comments hit per run longer than MAX_INLINE_RUN.
+function inlineCommentFlagsForFile(text, file) {
+  const style = commentStyleFor(file);
+  if (!style) return [];
+  const hits = [];
+  for (const r of inlineCommentRuns(text, style)) {
+    const n = r.lines.length;
+    if (n <= MAX_INLINE_RUN) continue;
+    hits.push({
+      line: r.lines[0],
+      rule: "fmt:sequential-inline-comments",
+      text: `${n}-line inline-comment run`,
+      action: "flag",
+      severity: inlineCommentSeverity(n),
+    });
+  }
+  return hits;
+}
+
+// Line ranges (1-based) of maximal comment-only runs of 2+ lines. A single-line
+// block is not a run; a `/*` inside a string (glob "**/*.ts") is not a comment.
 function commentRuns(text, style) {
   const lines = text.split("\n");
   const runs = [];
@@ -925,7 +975,9 @@ function addedLines(mergeBase, files) {
       continue;
     }
     if (!cur) continue;
-    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    // Anchor the hunk header at its closing @@; git appends function context
+    // there (e.g. "// note") that could otherwise read as a second header.
+    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line);
     if (!m) continue;
     const start = Number(m[1]);
     const count = m[2] === undefined ? 1 : Number(m[2]);
@@ -945,11 +997,11 @@ function isNewFile(mergeBase, file) {
 }
 
 // A hit is in scope when its line is one the diff added.
-// fmt:multiline-comment counts when ANY line of its block was added; fileLevel only for a new file.
+// The two -comment rules count when ANY line of the block or run was added.
 function hitInScope(h, lines, fresh) {
   if (h.fileLevel) return fresh;
-  if (h.rule === "fmt:multiline-comment") {
-    const m = /^(\d+)-line comment block$/.exec(h.text || "");
+  if (h.rule === "fmt:multiline-comment" || h.rule === "fmt:sequential-inline-comments") {
+    const m = /^(\d+)-line (?:comment block|inline-comment run)$/.exec(h.text || "");
     const n = m ? Number(m[1]) : 1;
     for (let k = h.line; k < h.line + n; k++) if (lines.has(k)) return true;
     return false;
@@ -1087,19 +1139,17 @@ function rulesTable() {
   for (const [r] of DELS) add(r, "fix");
   add("fmt:emoji", "fix");
   for (const [r] of FLAGS) add(r, "flag");
-  // fmt:multiline-comment is a hit kind of its own: not a FLAGS regex entry and
-  // not a BLOCK_RULES entry (see the source-comments section), but --rules must
-  // list it.
+  // Source-comment hit kinds: not FLAGS regexes or BLOCK_RULES entries, listed here.
   add("fmt:multiline-comment", "flag");
+  add("fmt:sequential-inline-comments", "flag");
   for (const [r] of BLOCK_RULES) add(r, "flag");
   const r2 = (x) => Number(x.toFixed(2)); // the row and the hit line agree at 2dp
   return [...seen].map(([name, action]) => {
     if (action === "fix") return `${name}\tfix\t1`;
     const block = BLOCK_RULES.find(([n]) => n === name);
     const lo = block ? block[1]() : severityOf(name);
-    // fmt:multiline-comment's severity is not static: it is a function of the
-    // block's line count, so its row is the ramp from its two-line floor.
-    const ramps = name === "fmt:multiline-comment" || (block && block[2]);
+    // A ramp whose floor is the quiet band (the two -comment rules).
+    const ramps = name === "fmt:multiline-comment" || name === "fmt:sequential-inline-comments" || (block && block[2]);
     return `${name}\tflag\t${r2(lo)}${ramps ? "..1" : ""}`;
   }).join("\n") + "\n";
 }
@@ -1245,7 +1295,8 @@ export function register(_ctx) {
 export const RULES = {
   SUBS, DELS, FLAGS, scanText, ANTITHESIS_RES, MEMORY_TREE, MAX_LEAD_WORDS, MAX_BULLET_WORDS, ANTITHESIS_THRESHOLD,
   // severity seam: the measurement functions and the threshold classifier
-  severityOf, essaySeverity, emphasisSeverity, antithesisSeverity, leadSentenceSeverity, multilineCommentSeverity, MAX_COMMENT_LINES, classify, ramp,
+  severityOf, essaySeverity, emphasisSeverity, antithesisSeverity, leadSentenceSeverity, multilineCommentSeverity, MAX_COMMENT_LINES,
+  inlineCommentSeverity, MAX_INLINE_RUN, inlineCommentRuns, inlineCommentFlagsForFile, classify, ramp,
   DEFAULT_WARN_AT, DEFAULT_FAIL_AT, SEVERITY_BY_FAMILY, SEVERITY_BY_RULE, parseThreshold, resolveThresholds, configThresholds,
 };
 export const blockLevelHits = blockFlagsForFile;

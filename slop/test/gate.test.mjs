@@ -124,6 +124,34 @@ test("--diff counts fmt:multiline-comment when only ONE line of the block is add
   assert.match(res.out, /6-line comment block/, res.out);
 });
 
+test("--diff counts fmt:sequential-inline-comments when ANY line of the run is added, not an unrelated line", () => {
+  // Six inline-comment lines in a row = error level (1.0), reported at line 1.
+  const runLines = Array.from({ length: 6 }, (_, i) => `step${i + 1}()  // step number ${i + 1} of the job`);
+
+  // Touch the LAST line of the run (line 6): the hit at line 1 is in scope.
+  const r = mkrepo();
+  const baseSrc = [...runLines, "export const done = true;", ""].join("\n");
+  r.write("src/job.js", baseSrc);
+  const base = r.commit("base");
+  r.write("src/job.js", baseSrc.replace("step number 6 of the job", "step six: post the totals"));
+  r.commit("edit the last inline comment");
+  const res = r.gate(["--diff", base, "--code"]);
+  assert.equal(res.code, 1, res.out + res.err);
+  assert.match(res.out, /fmt:sequential-inline-comments/, res.out);
+  assert.match(res.out, /6-line inline-comment run/, res.out);
+
+  // Add unrelated code lines far below the run: nothing in the run was added,
+  // so the hit is out of scope and the gate passes.
+  const u = mkrepo();
+  u.write("src/job.js", baseSrc);
+  const ubase = u.commit("base");
+  u.write("src/job.js", baseSrc + "export const extra = 1;\nexport const more = 2;\nexport const most = 3;\n");
+  u.commit("add unrelated code lines");
+  const out = u.gate(["--diff", ubase, "--code"]);
+  assert.equal(out.code, 0, out.out + out.err);
+  assert.doesNotMatch(out.out, /fmt:sequential-inline-comments/, out.out);
+});
+
 test("--diff counts a fileLevel hit (antithesis tic) on a NEW file but NOT on an existing one", () => {
   // Eleven ", not Y" tics pass ANTITHESIS_THRESHOLD (6) and score 1.0: an error.
   const tics = Array.from({ length: 11 }, (_, i) => `- the ${i}th rule is a habit, not a law`).join("\n") + "\n";
