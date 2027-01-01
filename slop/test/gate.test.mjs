@@ -152,6 +152,31 @@ test("--diff counts fmt:sequential-inline-comments when ANY line of the run is a
   assert.doesNotMatch(out.out, /fmt:sequential-inline-comments/, out.out);
 });
 
+test("--diff counts fmt:long-comment-line when its own long line is added, not an unrelated line", () => {
+  const longLine = "// " + "x".repeat(300) + ""; // 300 chars of comment text = error (1.0)
+  // A new long comment line added to an existing file is in scope.
+  const r = mkrepo();
+  r.write("src/x.js", "export const a = 1;\n");
+  const base = r.commit("base");
+  r.write("src/x.js", longLine + "export const a = 1;\n");
+  r.commit("add a long comment line");
+  const res = r.gate(["--diff", base, "--code"]);
+  assert.equal(res.code, 1, res.out + res.err);
+  assert.match(res.out, /fmt:long-comment-line/, res.out);
+
+  // The long line is already on base and the change touches an unrelated line
+  // far below it: the hit is out of scope and the gate passes.
+  const u = mkrepo();
+  const src = longLine + "export const a = 1;\n";
+  u.write("src/x.js", src);
+  const ubase = u.commit("base");
+  u.write("src/x.js", src + "export const b = 2;\nexport const c = 3;\n");
+  u.commit("add unrelated code lines");
+  const out = u.gate(["--diff", ubase, "--code"]);
+  assert.equal(out.code, 0, out.out + out.err);
+  assert.doesNotMatch(out.out, /fmt:long-comment-line/, out.out);
+});
+
 test("--diff counts a fileLevel hit (antithesis tic) on a NEW file but NOT on an existing one", () => {
   // Eleven ", not Y" tics pass ANTITHESIS_THRESHOLD (6) and score 1.0: an error.
   const tics = Array.from({ length: 11 }, (_, i) => `- the ${i}th rule is a habit, not a law`).join("\n") + "\n";

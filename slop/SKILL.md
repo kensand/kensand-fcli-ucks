@@ -63,7 +63,9 @@ carried verbatim.
 - **Scoping** (both modes, and the part the copies got wrong): a hit counts only
   when its line is one the diff added. `fmt:multiline-comment` and
   `fmt:sequential-inline-comments` are reported at the run's FIRST line with
-  its length in the text, so ANY line of the block or run being added counts. A `fileLevel` hit (`fmt:antithesis-tic`, the one-per-file
+  its length in the text, so ANY line of the block or run being added counts.
+  `fmt:long-comment-line` is one hit at the long line itself, so it counts when
+  that line is added. A `fileLevel` hit (`fmt:antithesis-tic`, the one-per-file
   tic) counts only for a **NEW** file  -  an existing file can already carry it on
   main.
 - **Output / exit** (same contract as the copies): per-hit
@@ -128,13 +130,18 @@ fail (exit 1); without it a warning-only file exits 0.
 | `fmt:antithesis-tic` | flag | 0.58..1 (by count past 6) | warning at 7, error at 9+ tics |
 | `fmt:multiline-comment` (`--code` source only) | flag | 0.625..1 (by block lines; 1–2 lines no hit) | warning at 3 lines, error at 6+ lines |
 | `fmt:sequential-inline-comments` (`--code` source only) | flag | 0.625..1 (by run lines; 1–2 lines no hit) | warning at 3 lines, error at 6+ lines |
+| `fmt:long-comment-line` (`--code` source only) | flag | 0.5..1 (by comment-text chars; ≤120 no hit) | warning at 121 chars, error at ~253 |
 
 The measured curves each rise from a floor at the trigger to 1.0 at the top of
 its span (`essaySeverity`, `emphasisSeverity`, `antithesisSeverity`,
-`leadSentenceSeverity`, `multilineCommentSeverity`, `inlineCommentSeverity` in `index.js`), so a hit just
+`leadSentenceSeverity`, `multilineCommentSeverity`, `inlineCommentSeverity`,
+`longCommentSeverity` in `index.js`), so a hit just
 over the line is a warning and a gross one tips into an error. The
 multiline-comment ramp starts at 3 lines (0.625), so its `--rules` floor (0.17)
-is the quiet band below the trigger, not a score any hit carries.
+is the quiet band below the trigger, not a score any hit carries. The
+long-comment-line ramp starts at 121 characters (0.50) and reaches 1.0 at three
+times the limit (360); with the default thresholds the error line is about 253
+characters.
 
 Note the deliberate default shift from the old binary gate: a single mild flag
 (hype 0.35, a pomp word 0.5) is now a **warning**, not an error, and exits 0 by
@@ -267,6 +274,18 @@ carries a human quote.
   comment; 3+ consecutive ones flag (3 = 0.625, 4 = 0.75, 6+ = 1.0), one hit
   per run at its first line, never rewritten. A blank, plain code, or
   comment-only line breaks the run; 1-2 in a row is silent. `--code` only.
+- **`fmt:long-comment-line`** - a single comment line past 120 characters of
+  comment text, the length counterpart that closes the reflow loophole in
+  `fmt:multiline-comment` (six lines of prose become one 290-character line and
+  the block rule sees a one-line note). Measured on the comment TEXT alone:
+  the marker, leading indent and a leading `*` gutter are stripped, and URLs,
+  `` `code` `` spans and a markdown link's target are removed before counting,
+  so a long line that is one URL or one code span is not a run-on. Covers a
+  `//` / `#` / `/* ... */` / `<!-- -->` comment line and a trailing inline
+  comment (`code // ...`), never a string literal. 120 is just past the p99 of
+  a clean tree (rewynd main before its reflow pass: p95 112, p99 119; this uck:
+  p95 90, p99 98). 121 characters is 0.50 (warning), 2× 0.75, 3× 1.0 (error);
+  one hit at the line itself, never rewritten. `--code` only.
 
 ## Agent memory trees are never policed
 
@@ -289,7 +308,8 @@ is scanned and rewritten as normal.
 - Only `.md/.markdown/.txt/.rst/.org/.adoc` are auto-scanned; explicit file
   args bypass the filter. `--code` adds the source extensions
   (js/ts/tsx/jsx/mjs/cjs/py/go/rs/c/h/rb/sh/zsh/yaml/yml) and is what turns on
-  `fmt:multiline-comment` and `fmt:sequential-inline-comments`. Binaries and files >2 MB are skipped.
+  `fmt:multiline-comment`, `fmt:sequential-inline-comments` and
+  `fmt:long-comment-line`. Binaries and files >2 MB are skipped.
 - `--fix` rewrites files with no backup — run it in a git tree (default
   target discovery already assumes one). It is idempotent: pass 2 changes
   nothing, which is what makes `f slop --fix` safe in a loop.

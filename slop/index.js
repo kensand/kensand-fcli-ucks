@@ -262,6 +262,7 @@ const SEVERITY_BY_RULE = {
   // warn-at, so --rules shows a ramp whose first rung (3 lines) is the warning.
   "fmt:multiline-comment": 0.17,
   "fmt:sequential-inline-comments": 0.17, // quiet band: --rules floor, ramp is inlineCommentSeverity
+  "fmt:long-comment-line": 0.17, // quiet band: --rules floor, ramp is longCommentSeverity
 };
 
 function severityOf(rule) {
@@ -296,6 +297,10 @@ const multilineCommentSeverity = (lines) => lines <= MAX_COMMENT_LINES ? 0 : ram
 // MAX_INLINE_RUN is the largest run that still produces no hit; 0.17 is the --rules floor.
 const MAX_INLINE_RUN = 2;
 const inlineCommentSeverity = (lines) => lines <= MAX_INLINE_RUN ? 0 : ramp(lines - MAX_INLINE_RUN, 0.5, 4);
+// A comment line past MAX_COMMENT_CHARS of text is a reflowed block in one line:
+// 121 -> 0.50 warning, 2x -> 0.75, 3x -> 1.0. 0.17 is the quiet --rules floor.
+const MAX_COMMENT_CHARS = 120;
+const longCommentSeverity = (len) => len <= MAX_COMMENT_CHARS ? 0 : ramp(len - MAX_COMMENT_CHARS, 0.5, MAX_COMMENT_CHARS * 2);
 
 function classify(severity, th) {
   if (severity >= th.failAt) return "error";
@@ -329,13 +334,15 @@ const USAGE =
   "            essay-in-a-bullet 0.5..1 by word count, antithesis-tic 0.5..1 by\n" +
   "            count, emphasis-inflation 0.5..1 by bold spans, bold-lead-sentence\n" +
   "            0.5..1 by words, multiline-comment and sequential-inline-comments\n" +
-  "            0.5..1 by run lines (3 = 0.625, 6+ = 1.0), lexicon words by family\n" +
-  "            (pomp .5, hype .35, …)\n" +
+  "            0.5..1 by run lines (3 = 0.625, 6+ = 1.0), long-comment-line\n" +
+  "            0.5..1 by comment-text characters (121 = 0.50, 2x = 0.75, 3x = 1.0),\n" +
+  "            lexicon words by family (pomp .5, hype .35, …)\n" +
   "  verdict:  >= fail-at = error (exit 1) · >= warn-at = warning · below = info\n" +
   "  gate:  --diff exits 1 when an ADDED line carries an error hit; --staged exits\n" +
   "         1 when a staged file carries one; both are 2 on a broken base or usage.\n" +
   "         fmt:multiline-comment and fmt:sequential-inline-comments count when\n" +
-  "         any line of the block or run is added; a fileLevel hit\n" +
+  "         any line of the block or run is added, and fmt:long-comment-line when\n" +
+  "         its own line is added; a fileLevel hit\n" +
   "         (fmt:antithesis-tic) only for a NEW file. --uck <checkout>\n" +
   "         names the checkout whose scanner --diff runs (default: this uck).\n" +
   "  hook:  SLOP_SKIP=1 skips the hook; SLOP_CMD overrides the runner (the hook\n" +
@@ -348,7 +355,9 @@ const USAGE =
   "             the ', not X' tic (once per file, past a threshold),\n" +
   "             multiline comments in --code source files (3 lines 0.63 warning,\n" +
   "             6+ lines 1.00 error), sequential inline comments in --code\n" +
-  "             source files (3 consecutive lines 0.63 warning, 6+ 1.00 error)\n" +
+  "             source files (3 consecutive lines 0.63 warning, 6+ 1.00 error),\n" +
+  "             comment lines over 120 characters of text (121 = 0.50 warning,\n" +
+  "             3x = 1.00 error; URLs and `code spans` excluded, --code only)\n" +
   "  --fix applies only action=fix hits with severity >= fail-at\n" +
   "  skipped:  leak rule is silent under a bot/agent memory tree\n" +
   "  exit: 0 clean/warnings-only · 1 error (or remaining after --fix) · 2 usage error\n";
@@ -671,6 +680,7 @@ function scanText(text, opts = {}) {
   if (!inMemory && opts.code) {
     allHits.push(...commentFlagsForFile(text, opts.file));
     allHits.push(...inlineCommentFlagsForFile(text, opts.file));
+    allHits.push(...commentLengthFlagsForFile(text, opts.file));
   }
   allHits.sort((a, b) => a.line - b.line);
 
@@ -836,6 +846,118 @@ function commentFlagsForFile(text, file) {
       text: `${n}-line comment block`,
       action: "flag",
       severity: multilineCommentSeverity(n),
+    });
+  }
+  return hits;
+}
+
+// ---- comment length (--code) ---------------------------------------------
+// fmt:long-comment-line: each comment line's own text vs MAX_COMMENT_CHARS.
+function trailingCommentStart(l) {
+  let q = ""; // the open quote char, or "" outside a literal
+  for (let i = 0; i < l.length; i++) {
+    const c = l[i];
+    if (q) {
+      if (c === "\\") { i++; continue; }
+      if (c === q) q = "";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { q = c; continue; }
+    if (c === "/" && l[i + 1] === "/" && i > 0 && /\s/.test(l[i - 1])) return i;
+  }
+  return -1;
+}
+
+// Same idea for a hash-style line (`#` outside quotes, after whitespace).
+function trailingHashStart(l) {
+  let q = "";
+  for (let i = 0; i < l.length; i++) {
+    const c = l[i];
+    if (q) {
+      if (c === "\\") { i++; continue; }
+      if (c === q) q = "";
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === "#" && i > 0 && /\s/.test(l[i - 1])) return i;
+  }
+  return -1;
+}
+
+function commentTexts(text, style) {
+  const lines = text.split("\n");
+  const out = [];
+  const slash = style === COMMENT_STYLES.slash;
+  const hash = style === COMMENT_STYLES.hash;
+  const html = style === COMMENT_STYLES.html;
+  let inBlock = false; // inside a /* ... */ (or <!-- -->) block spanning lines
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    let body = null;
+    if (html) {
+      // <!-- ... --> may be one line or span several; text is what sits between.
+      if (inBlock) {
+        body = l.replace(/-->\s*$/, "");
+        if (/-->\s*$/.test(l)) inBlock = false;
+      } else if (/^\s*<!--/.test(l)) {
+        body = l.replace(/^\s*<!--\s?/, "").replace(/\s?-->\s*$/, "");
+        inBlock = !/-->\s*$/.test(l);
+      }
+    } else if (slash) {
+      const lineLead = /^\s*\/\/(.*)$/.exec(l);
+      if (lineLead) {
+        body = lineLead[1];
+      } else if (inBlock) {
+        // continuation line of a /* ... */ block: strip a leading `*` gutter.
+        body = l.replace(/^\s*\*?\s?/, "").replace(/\s*\*\/\s*$/, "");
+        if (/\*\/\s*$/.test(l)) inBlock = false;
+      } else if (/^\s*\/\*/.test(l)) {
+        body = l.replace(/^\s*\/\*+\s?/, "").replace(/\s*\*\/\s*$/, "");
+        inBlock = !/\*\/\s*$/.test(l);
+      } else {
+        const at = trailingCommentStart(l);
+        if (at !== -1) body = l.slice(at + 2).replace(/^\s?/, "");
+      }
+    } else if (hash) {
+      const m = /^\s*#(.*)$/.exec(l);
+      if (m) body = m[1];
+      else {
+        const at = trailingHashStart(l);
+        if (at !== -1) body = l.slice(at + 1).replace(/^\s?/, "");
+      }
+    }
+    out.push(body === null ? null : body);
+  }
+  return out;
+}
+
+// Strip what must not count toward a comment line's length: URLs, `code` spans
+// and a link target. A long line that is one URL is not a run-on.
+function measuredCommentLength(body) {
+  const stripped = body
+    .replace(/`[^`]*`/g, "")
+    .replace(/\]\([^)]*\)/g, "]")
+    .replace(/\b(?:https?|ftp):\/\/\S+/gi, "");
+  return stripped.trim().length;
+}
+
+// One fmt:long-comment-line hit per comment line whose measured text is over
+// MAX_COMMENT_CHARS. The hit is reported at that line; the text names the length.
+function commentLengthFlagsForFile(text, file) {
+  const style = commentStyleFor(file);
+  if (!style) return [];
+  const hits = [];
+  const bodies = commentTexts(text, style);
+  for (let i = 0; i < bodies.length; i++) {
+    if (bodies[i] === null) continue;
+    const len = measuredCommentLength(bodies[i]);
+    if (len <= MAX_COMMENT_CHARS) continue;
+    hits.push({
+      line: i + 1,
+      rule: "fmt:long-comment-line",
+      text: `${len}-char comment line`,
+      action: "flag",
+      severity: longCommentSeverity(len),
     });
   }
   return hits;
@@ -1142,14 +1264,15 @@ function rulesTable() {
   // Source-comment hit kinds: not FLAGS regexes or BLOCK_RULES entries, listed here.
   add("fmt:multiline-comment", "flag");
   add("fmt:sequential-inline-comments", "flag");
+  add("fmt:long-comment-line", "flag");
   for (const [r] of BLOCK_RULES) add(r, "flag");
   const r2 = (x) => Number(x.toFixed(2)); // the row and the hit line agree at 2dp
   return [...seen].map(([name, action]) => {
     if (action === "fix") return `${name}\tfix\t1`;
     const block = BLOCK_RULES.find(([n]) => n === name);
     const lo = block ? block[1]() : severityOf(name);
-    // A ramp whose floor is the quiet band (the two -comment rules).
-    const ramps = name === "fmt:multiline-comment" || name === "fmt:sequential-inline-comments" || (block && block[2]);
+    // A ramp whose floor is the quiet band (the source-comment rules).
+    const ramps = name === "fmt:multiline-comment" || name === "fmt:sequential-inline-comments" || name === "fmt:long-comment-line" || (block && block[2]);
     return `${name}\tflag\t${r2(lo)}${ramps ? "..1" : ""}`;
   }).join("\n") + "\n";
 }
@@ -1297,6 +1420,7 @@ export const RULES = {
   // severity seam: the measurement functions and the threshold classifier
   severityOf, essaySeverity, emphasisSeverity, antithesisSeverity, leadSentenceSeverity, multilineCommentSeverity, MAX_COMMENT_LINES,
   inlineCommentSeverity, MAX_INLINE_RUN, inlineCommentRuns, inlineCommentFlagsForFile, classify, ramp,
+  longCommentSeverity, MAX_COMMENT_CHARS, commentTexts, measuredCommentLength, commentLengthFlagsForFile,
   DEFAULT_WARN_AT, DEFAULT_FAIL_AT, SEVERITY_BY_FAMILY, SEVERITY_BY_RULE, parseThreshold, resolveThresholds, configThresholds,
 };
 export const blockLevelHits = blockFlagsForFile;
